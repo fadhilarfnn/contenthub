@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",
+    "dev:go": "node scripts/dev-go.mjs",
     "start": "NODE_ENV=production node server.ts",
     "build": "vite build",
     "preview": "vite preview",

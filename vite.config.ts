@@ -3,11 +3,35 @@ import react from '@vitejs/plugin-react';
 import fs from 'node:fs';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {defineConfig} from 'vite';
+import {defineConfig, type ProxyOptions} from 'vite';
 
 const ROOT_DIR = path.dirname(fileURLToPath(import.meta.url));
 
 export default defineConfig(() => {
+  const apiProxyTarget = process.env.VITE_API_PROXY_TARGET?.trim();
+
+  function createGoProxyOptions(target: string): ProxyOptions {
+    return {
+      target,
+      changeOrigin: false,
+      xfwd: true,
+      configure: (proxy) => {
+        proxy.on('error', (err, _req, res) => {
+          if (res && 'writeHead' in res && !res.headersSent) {
+            res.writeHead(503, {'Content-Type': 'application/json; charset=utf-8'});
+            res.end(
+              JSON.stringify({
+                code: 'API_UNREACHABLE',
+                error: 'Server backend Go tidak merespons.',
+                details: err.message,
+              })
+            );
+          }
+        });
+      },
+    };
+  }
+
   return {
     plugins: [
       react(),
@@ -49,6 +73,14 @@ export default defineConfig(() => {
       hmr: process.env.DISABLE_HMR !== 'true',
       // Disable file watching when DISABLE_HMR is true to save CPU during agent edits.
       watch: process.env.DISABLE_HMR === 'true' ? null : {},
+      ...(apiProxyTarget
+        ? {
+            proxy: {
+              '/api': createGoProxyOptions(apiProxyTarget),
+              '/healthz': createGoProxyOptions(apiProxyTarget),
+            },
+          }
+        : {}),
     },
   };
 });
