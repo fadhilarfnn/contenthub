@@ -1,0 +1,112 @@
+{
+  "schema_version": "1.0.0",
+  "ruleset_id": "education-ctml-mayer",
+  "content_type": "education",
+  "index_reference": "docs/references/INDEX.md",
+  "rules": [
+    {
+      "id": "RULE-EDU-001",
+      "ref_id": "REF-EDU-01",
+      "verification_status": "Verified",
+      "name": "Mandatory Analogy Block After Core Concept",
+      "severity": "GUIDELINE",
+      "weight": 15,
+      "check": {
+        "type": "require_block_order",
+        "anchor_block": "KONSEP_INTI",
+        "required_after": "ANALOGI"
+      },
+      "message": "Materi edukasi wajib menyertakan blok [ANALOGI] setelah [KONSEP_INTI] untuk mengaitkan konsep baru ke pengetahuan awal penonton.",
+      "citation": "Mayer, R. E. (2009). Multimedia Learning (2nd ed., Ch. 10) — Pre-training & Generative Integration. Cambridge University Press.",
+      "reference_path": "docs/references/papers/mayer-2009-multimedia-learning.md"
+    },
+    {
+      "id": "RULE-EDU-002",
+      "ref_id": "REF-EDU-01",
+      "verification_status": "Verified",
+      "name": "Coherence Principle (Extraneous Fluff Guard)",
+      "severity": "GUIDELINE",
+      "weight": 15,
+      "check": {
+        "type": "forbid_filler_phrases",
+        "target_blocks": ["HOOK", "NARASI", "KONSEP_INTI"],
+        "forbidden_patterns": [
+          "sebelum kita mulai jangan lupa",
+          "kembali lagi bersama aku",
+          "kembali lagi bersama saya",
+          "maaf baru upload",
+          "ngomong-ngomong kemarin"
+        ]
+      },
+      "message": "Terdeteksi kalimat basa-basi/pengisi (extraneous fluff) yang tidak mendukung tujuan belajar inti dan menambah beban memori kerja.",
+      "citation": "Mayer, R. E. (2009). Multimedia Learning (2nd ed., Ch. 4) — Coherence Principle. Cambridge University Press.",
+      "reference_path": "docs/references/papers/mayer-2009-multimedia-learning.md"
+    },
+    {
+      "id": "RULE-EDU-003",
+      "ref_id": "REF-EDU-01",
+      "verification_status": "Verified",
+      "name": "Signaling Principle (Visual Attention Cue)",
+      "severity": "GUIDELINE",
+      "weight": 15,
+      "check": {
+        "type": "require_signaling_cue",
+        "source_block": "VISUAL_CUE",
+        "required_markers": ["highlight", "panah", "arrow", "bold", "fokus", "zoom", "label", "diagram"]
+      },
+      "message": "Blok [VISUAL_CUE] belum memuat penanda fokus eksplisit (misal: highlight, panah, label, diagram) untuk mengarahkan perhatian visual penonton.",
+      "citation": "Mayer, R. E. (2009). Multimedia Learning (2nd ed., Ch. 5) — Signaling Principle. Cambridge University Press.",
+      "reference_path": "docs/references/papers/mayer-2009-multimedia-learning.md"
+    },
+    {
+      "id": "RULE-EDU-004",
+      "ref_id": "REF-EDU-01",
+      "verification_status": "Verified",
+      "name": "Redundancy Check (Voiceover vs On-Screen Text)",
+      "severity": "GUIDELINE",
+      "weight": 20,
+      "check": {
+        "type": "max_text_overlap_ratio",
+        "source_a": "NARASI",
+        "source_b": "VISUAL_TEXT",
+        "max_ratio": 0.6
+      },
+      "message": "Teks di layar ([VISUAL_TEXT]) terlalu menyalin narasi suara ([NARASI]) (>60% kemiripan kata). Ringkas menjadi kata kunci agar tidak membebani kanal visual.",
+      "citation": "Mayer, R. E. (2009). Multimedia Learning (2nd ed., Ch. 6) — Redundancy Principle. Cambridge University Press.",
+      "reference_path": "docs/references/papers/mayer-2009-multimedia-learning.md"
+    },
+    {
+      "id": "RULE-EDU-005",
+      "ref_id": "REF-EDU-01",
+      "verification_status": "Verified",
+      "name": "Temporal & Spatial Contiguity Alignment",
+      "severity": "HARD_RULE",
+      "weight": 20,
+      "check": {
+        "type": "require_timestamp_overlap",
+        "primary_block": "NARASI",
+        "companion_block": "VISUAL_CUE",
+        "max_gap_seconds": 1.0
+      },
+      "message": "Blok [VISUAL_CUE] harus memiliki timestamp yang beririsan atau berdekatan (<=1.0 detik) dengan [NARASI] pembahasannya agar audio dan visual tersaji simultan.",
+      "citation": "Mayer, R. E. (2009). Multimedia Learning (2nd ed., Ch. 7–8) — Spatial & Temporal Contiguity Principles. Cambridge University Press.",
+      "reference_path": "docs/references/papers/mayer-2009-multimedia-learning.md"
+    },
+    {
+      "id": "RULE-EDU-006",
+      "ref_id": "REF-EDU-01",
+      "verification_status": "Verified",
+      "name": "Segmenting Principle (Micro-Segment Word Cap)",
+      "severity": "GUIDELINE",
+      "weight": 15,
+      "check": {
+        "type": "max_words_per_block",
+        "target_block": "NARASI",
+        "max_words": 65
+      },
+      "message": "Satu segmen [NARASI] melebihi 65 kata tanpa pemecahan segmen. Pecah menjadi dua blok terstruktur agar mudah dicerna penonton.",
+      "citation": "Mayer, R. E. (2009). Multimedia Learning (2nd ed., Ch. 9) — Segmenting Principle. Cambridge University Press.",
+      "reference_path": "docs/references/papers/mayer-2009-multimedia-learning.md"
+    }
+  ]
+}

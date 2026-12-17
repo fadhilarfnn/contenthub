@@ -1,0 +1,919 @@
+openapi: 3.1.0
+info:
+  title: ContentHub Core API
+  version: 1.2.0
+  summary: Single Source of Truth REST Contract for ContentHub (Express TypeScript API <-> Vite + React Web Client)
+  description: >-
+    Kontrak OpenAPI tunggal sesuai Bagian 2 AGENT.md. Backend aktif berjalan di Express (TypeScript) pada port 3000
+    bersama Vite, dilindungi autentikasi Google Identity Services (verifikasi ID token via google-auth-library,
+    email allowlist ALLOWED_EMAILS, cookie sesi bertanda tangan HttpOnly+Secure dengan SESSION_SECRET, dan proteksi CSRF),
+    menyimpan Series dan MasterContent ke PostgreSQL online (DATABASE_URL), serta mengeksekusi validasi naskah DSL
+    deterministik lewat WebAssembly packages/dsl-rust (apps/web/src/lib/wasm) dengan aturan dari contracts/dsl-rules/*.json.
+servers:
+  - url: http://localhost:3000/api/v1
+    description: Unified Express TypeScript API + Vite Web Server (port 3000)
+security:
+  - SessionCookie: []
+tags:
+  - name: Auth
+    description: Autentikasi Google Identity Services (popup ID token), allowlist email, cookie sesi bertanda tangan, & proteksi CSRF
+  - name: Accounts
+    description: Multi-account OAuth flow & AES-256-GCM encrypted token vault
+  - name: Library
+    description: Pustaka Konten (Series, MasterContent, Google Drive Asset Cache)
+  - name: Validator
+    description: Deterministic DSL Script & Platform UI Safe Zone Validation
+  - name: Scheduler
+    description: Staggered Batch Upload Queue, Async Jobs & Sentiment Comments
+  - name: Analytics
+    description: Evidence-Linked Micro-Retention, Hook Matrix & Sentiment Gap
+paths:
+  /api/auth/config:
+    servers:
+      - url: http://localhost:3000
+        description: Root server origin untuk endpoint autentikasi publik
+    get:
+      tags: [Auth]
+      operationId: getAuthConfig
+      summary: Ambil konfigurasi publik Google Identity Services (Client ID dari GOOGLE_CLIENT_ID; fail closed bila env auth belum lengkap)
+      security: []
+      responses:
+        '200':
+          description: Status kesiapan konfigurasi autentikasi dan Google Client ID publik (null bila belum lengkap)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthConfigResponse'
+
+  /api/auth/google:
+    servers:
+      - url: http://localhost:3000
+        description: Root server origin untuk pertukaran ID token Google
+    post:
+      tags: [Auth]
+      operationId: signInWithGoogle
+      summary: Verifikasi ID token Google Identity Services (signature, aud, iss, exp, email_verified) + cek ALLOWED_EMAILS, lalu terbitkan cookie sesi bertanda tangan
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/GoogleSignInRequest'
+      responses:
+        '200':
+          description: Login berhasil; cookie sesi HttpOnly Secure diterbitkan dan csrf_token dikembalikan
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthSessionResponse'
+        '400':
+          description: Payload credential kosong atau tidak valid
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: ID token tidak valid, kedaluwarsa, aud/iss salah, atau email_verified bukan true
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: Email tidak terdaftar pada ALLOWED_EMAILS ("Email ini belum terdaftar") atau Origin tidak cocok
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: Konfigurasi env autentikasi (GOOGLE_CLIENT_ID, ALLOWED_EMAILS, SESSION_SECRET) belum lengkap (fail closed)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /api/auth/me:
+    servers:
+      - url: http://localhost:3000
+        description: Root server origin untuk verifikasi sesi aktif
+    get:
+      tags: [Auth]
+      operationId: getCurrentAuthSession
+      summary: Periksa status sesi login aktif dari cookie bertanda tangan dan kembalikan profil pengguna + csrf_token
+      security: []
+      responses:
+        '200':
+          description: Status sesi saat ini (authenticated=true disertai user & csrf_token bila cookie valid; authenticated=false bila belum login atau env auth belum lengkap)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthSessionResponse'
+
+  /api/auth/logout:
+    servers:
+      - url: http://localhost:3000
+        description: Root server origin untuk menghapus sesi
+    post:
+      tags: [Auth]
+      operationId: logoutSession
+      summary: Hapus cookie sesi aktif (dilindungi pemeriksaan CSRF)
+      security:
+        - SessionCookie: []
+          CsrfTokenHeader: []
+      responses:
+        '200':
+          description: Cookie sesi dihapus
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok]
+                properties:
+                  ok:
+                    type: boolean
+        '403':
+          description: Validasi CSRF (Origin atau X-CSRF-Token) gagal
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /accounts:
+    get:
+      tags: [Accounts]
+      operationId: listSocialAccounts
+      summary: Ambil daftar akun media sosial terhubung dalam workspace
+      parameters:
+        - $ref: '#/components/parameters/WorkspaceIdQuery'
+      responses:
+        '200':
+          description: Daftar akun sosial media beserta kuota harian dan status token
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/SocialAccount'
+  /accounts/{id}:
+    delete:
+      tags: [Accounts]
+      operationId: disconnectSocialAccount
+      summary: Putuskan koneksi akun sosial media dan hapus token terenkripsi dari vault
+      parameters:
+        - $ref: '#/components/parameters/ResourceIdPath'
+      responses:
+        '204':
+          description: Akun berhasil dihapus dari vault
+  /oauth/{platform}/authorize:
+    get:
+      tags: [Accounts]
+      operationId: getOAuthAuthorizeUrl
+      summary: Buat URL otorisasi OAuth2 berstatus CSRF-protected untuk platform sosial/Drive
+      parameters:
+        - name: platform
+          in: path
+          required: true
+          schema:
+            $ref: '#/components/schemas/OAuthProvider'
+      responses:
+        '200':
+          description: URL redirect otorisasi OAuth2
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [authorize_url, state]
+                properties:
+                  authorize_url:
+                    type: string
+                    format: uri
+                  state:
+                    type: string
+  /oauth/{platform}/callback:
+    get:
+      tags: [Accounts]
+      operationId: handleOAuthCallback
+      summary: Terima kode otorisasi OAuth2, enkripsi token dengan AES-256-GCM, dan simpan ke PostgreSQL
+      parameters:
+        - name: platform
+          in: path
+          required: true
+          schema:
+            $ref: '#/components/schemas/OAuthProvider'
+        - name: code
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: state
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Token berhasil dienkripsi dan akun terdaftar
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SocialAccount'
+
+  /series:
+    get:
+      tags: [Library]
+      operationId: listSeries
+      summary: Ambil daftar seri konten pada Pustaka Konten
+      parameters:
+        - $ref: '#/components/parameters/WorkspaceIdQuery'
+      responses:
+        '200':
+          description: Daftar seri konten
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/ContentSeries'
+    post:
+      tags: [Library]
+      operationId: createSeries
+      summary: Buat seri konten baru dan simpan ke PostgreSQL
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateSeriesRequest'
+      responses:
+        '201':
+          description: Seri konten berhasil dibuat
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ContentSeries'
+
+  /contents:
+    get:
+      tags: [Library]
+      operationId: listMasterContents
+      summary: Ambil daftar MasterContent dari PostgreSQL tanpa memanggil Google Drive API langsung
+      parameters:
+        - $ref: '#/components/parameters/WorkspaceIdQuery'
+        - name: series_id
+          in: query
+          schema:
+            type: string
+            format: uuid
+        - name: status
+          in: query
+          schema:
+            $ref: '#/components/schemas/ContentStatus'
+      responses:
+        '200':
+          description: Daftar MasterContent beserta ringkasan status Kanban
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/MasterContent'
+    post:
+      tags: [Library]
+      operationId: createMasterContent
+      summary: Buat MasterContent baru (mendukung parent_content_id untuk repurposing pipeline)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateMasterContentRequest'
+      responses:
+        '201':
+          description: MasterContent berhasil dibuat
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MasterContent'
+
+  /contents/{id}:
+    get:
+      tags: [Library]
+      operationId: getMasterContent
+      summary: Ambil detail satu MasterContent beserta varian platform
+      parameters:
+        - $ref: '#/components/parameters/ResourceIdPath'
+      responses:
+        '200':
+          description: Detail MasterContent
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MasterContent'
+    patch:
+      tags: [Library]
+      operationId: updateMasterContent
+      summary: Perbarui naskah DSL, tipe hook, atau status alur kerja MasterContent
+      parameters:
+        - $ref: '#/components/parameters/ResourceIdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateMasterContentRequest'
+      responses:
+        '200':
+          description: MasterContent berhasil diperbarui dengan version dinaikkan secara atomik
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MasterContent'
+        '409':
+          description: Konflik versi (optimistic locking) — naskah sudah diubah orang lain sehingga tidak ada data yang diubah
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /contents/{id}/assets:
+    get:
+      tags: [Library]
+      operationId: listContentAssets
+      summary: Ambil metadata aset Google Drive yang di-cache di tabel drive_assets
+      parameters:
+        - $ref: '#/components/parameters/ResourceIdPath'
+      responses:
+        '200':
+          description: Daftar aset Drive ter-cache
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/DriveAsset'
+
+  /drive/sync:
+    post:
+      tags: [Library]
+      operationId: triggerDriveSync
+      summary: Enqueue job Asynq untuk menyinkronkan metadata folder Google Drive ke PostgreSQL
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [workspace_id]
+              properties:
+                workspace_id:
+                  type: string
+                  format: uuid
+                folder_id:
+                  type: string
+      responses:
+        '202':
+          description: Job sinkronisasi Google Drive berhasil masuk antrean Redis/Asynq
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AsyncJobReceipt'
+
+  /contents/{id}/validate:
+    post:
+      tags: [Validator]
+      operationId: validateContentDsl
+      summary: Evaluasi naskah DSL di server lewat WebAssembly packages/dsl-rust (apps/web/src/lib/wasm) terhadap contracts/dsl-rules/*.json dan simpan jejak audit sitasi ke PostgreSQL
+      parameters:
+        - $ref: '#/components/parameters/ResourceIdPath'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                default_platform:
+                  type: string
+                  enum: [tiktok, youtube_shorts, instagram_reels]
+                  default: tiktok
+                version:
+                  type: integer
+                  minimum: 1
+                  description: Versi naskah yang sedang dilihat client; jika tidak cocok dengan versi terkini di database, validasi ditolak dengan HTTP 409 tanpa menyimpan hasil.
+      responses:
+        '200':
+          description: Hasil validasi deterministik beserta daftar isu, pengukuran detail, dan sitasi sumber primer
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ValidationRunResult'
+        '409':
+          description: Naskah sudah berubah sejak dibaca untuk divalidasi sehingga hasil validasi tidak disimpan
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /contents/{id}/validations:
+    get:
+      tags: [Validator]
+      operationId: listContentValidations
+      summary: Ambil riwayat hasil validasi DSL yang tersimpan di PostgreSQL beserta daftar isu sitasi
+      parameters:
+        - $ref: '#/components/parameters/ResourceIdPath'
+      responses:
+        '200':
+          description: Daftar riwayat validasi dari terbaru ke terlama
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/ValidationRunResult'
+
+  /variants/{id}/validate-ui:
+    post:
+      tags: [Validator]
+      operationId: validateVariantSafeZone
+      summary: Kirim job pemeriksaan frame UI Safe Zone ke services/media-worker-py melalui queue
+      parameters:
+        - $ref: '#/components/parameters/ResourceIdPath'
+      responses:
+        '202':
+          description: Job pemeriksaan UI Safe Zone dijadwalkan
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AsyncJobReceipt'
+
+  /variants/batch-schedule:
+    post:
+      tags: [Scheduler]
+      operationId: batchScheduleVariants
+      summary: Jadwalkan batch upload lintas akun dengan staggered anti-spam delay (15–45 menit)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BatchScheduleRequest'
+      responses:
+        '202':
+          description: Daftar varian berhasil dijadwalkan dengan staggered timestamp deterministik
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BatchScheduleResponse'
+
+  /jobs/{id}:
+    get:
+      tags: [Scheduler]
+      operationId: getAsyncJobStatus
+      summary: Pantau status eksekusi job Asynq (Drive sync, UI safe-zone check, batch upload)
+      parameters:
+        - $ref: '#/components/parameters/ResourceIdPath'
+      responses:
+        '200':
+          description: Status job terkini
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AsyncJobReceipt'
+
+  /comments:
+    get:
+      tags: [Scheduler]
+      operationId: listSocialComments
+      summary: Ambil komentar lintas platform yang telah diklasifikasikan sentimennya
+      parameters:
+        - name: sentiment
+          in: query
+          schema:
+            $ref: '#/components/schemas/SentimentLabel'
+        - name: flagged_for_dsl_review
+          in: query
+          schema:
+            type: boolean
+      responses:
+        '200':
+          description: Daftar komentar beserta skor kepercayaan sentimen
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/SocialComment'
+
+  /analytics/overview:
+    get:
+      tags: [Analytics]
+      operationId: getAnalyticsOverview
+      summary: Ambil ringkasan Micro-Retention Checkpoints (1s, 3s, midpoint, completion) berbasis bukti
+      parameters:
+        - $ref: '#/components/parameters/WorkspaceIdQuery'
+      responses:
+        '200':
+          description: Ringkasan diagnostik retensi dan rekomendasi berbasis bukti
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AnalyticsOverview'
+
+  /analytics/hook-matrix:
+    get:
+      tags: [Analytics]
+      operationId: getHookPerformanceMatrix
+      summary: Bandingkan performa 3s Retention antar tipe Hook DSL pada topik setara
+      parameters:
+        - $ref: '#/components/parameters/WorkspaceIdQuery'
+      responses:
+        '200':
+          description: Matriks perbandingan tipe Hook
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/HookMatrixRow'
+
+  /analytics/series-leaderboard:
+    get:
+      tags: [Analytics]
+      operationId: getSeriesLeaderboard
+      summary: Agregasi rata-rata Completion Rate dan Engagement Rate per Seri Konten
+      parameters:
+        - $ref: '#/components/parameters/WorkspaceIdQuery'
+      responses:
+        '200':
+          description: Peringkat performa seri terhadap baseline akun
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/SeriesBenchmarkRow'
+
+  /analytics/sentiment-gap:
+    get:
+      tags: [Analytics]
+      operationId: getSentimentRetentionGap
+      summary: Deteksi konten dengan views/retensi awal tinggi namun sentimen komentar negatif (misaligned hook)
+      parameters:
+        - $ref: '#/components/parameters/WorkspaceIdQuery'
+      responses:
+        '200':
+          description: Daftar konten yang terindikasi memiliki sentiment-to-retention gap
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/SentimentGapRow'
+
+components:
+  securitySchemes:
+    SessionCookie:
+      type: apiKey
+      in: cookie
+      name: contenthub_session
+      description: Cookie sesi bertanda tangan HMAC-SHA256 (SESSION_SECRET) dengan atribut HttpOnly, Secure, SameSite=None, dan masa berlaku terbatas.
+    CsrfTokenHeader:
+      type: apiKey
+      in: header
+      name: X-CSRF-Token
+      description: Token CSRF terikat sesi yang wajib dikirim pada seluruh permintaan pengubah data (POST, PUT, PATCH, DELETE) bersama verifikasi Origin.
+  parameters:
+    WorkspaceIdQuery:
+      name: workspace_id
+      in: query
+      required: false
+      description: Opsional; bila kosong menggunakan workspace lokal default ContentHub.
+      schema:
+        type: string
+        format: uuid
+    ResourceIdPath:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+
+  schemas:
+    AuthConfigResponse:
+      type: object
+      required: [configured, google_client_id]
+      properties:
+        configured: { type: boolean }
+        google_client_id: { type: [string, 'null'] }
+
+    GoogleSignInRequest:
+      type: object
+      required: [credential]
+      properties:
+        credential: { type: string, minLength: 10 }
+
+    AuthUser:
+      type: object
+      required: [email]
+      properties:
+        email: { type: string, format: email }
+        name: { type: string }
+        picture: { type: string, format: uri }
+
+    AuthSessionResponse:
+      type: object
+      required: [authenticated, user, csrf_token]
+      properties:
+        authenticated: { type: boolean }
+        user:
+          oneOf:
+            - $ref: '#/components/schemas/AuthUser'
+            - type: 'null'
+        csrf_token: { type: [string, 'null'] }
+
+    ErrorResponse:
+      type: object
+      required: [error]
+      properties:
+        code: { type: string }
+        error: { type: string }
+        details: { type: string }
+
+    PlatformType:
+      type: string
+      enum: [youtube, instagram, tiktok, linkedin, x, threads]
+    OAuthProvider:
+      type: string
+      enum: [google_drive, youtube, instagram, tiktok]
+    ContentStatus:
+      type: string
+      enum: [idea, drafting_dsl, validation_passed, production, ui_check, scheduled, published, analyzed, failed]
+    ValidationSeverity:
+      type: string
+      enum: [HARD_RULE, GUIDELINE]
+    SentimentLabel:
+      type: string
+      enum: [positive, neutral, negative]
+
+    SocialAccount:
+      type: object
+      required: [id, workspace_id, platform, account_handle, daily_upload_limit, is_active]
+      properties:
+        id: { type: string, format: uuid }
+        workspace_id: { type: string, format: uuid }
+        platform: { $ref: '#/components/schemas/PlatformType' }
+        account_handle: { type: string }
+        external_account_id: { type: string }
+        token_expires_at: { type: string, format: date-time }
+        daily_upload_limit: { type: integer, minimum: 1 }
+        is_active: { type: boolean }
+
+    ContentSeries:
+      type: object
+      required: [id, workspace_id, name, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        workspace_id: { type: string, format: uuid }
+        name: { type: string }
+        description: { type: string }
+        drive_folder_id: { type: string }
+        created_at: { type: string, format: date-time }
+
+    CreateSeriesRequest:
+      type: object
+      required: [name]
+      properties:
+        workspace_id: { type: string, format: uuid }
+        name: { type: string, minLength: 2, maxLength: 150 }
+        description: { type: string }
+
+    MasterContent:
+      type: object
+      required: [id, workspace_id, title, content_type, script_dsl, status, version, created_at, updated_at]
+      properties:
+        id: { type: string, format: uuid }
+        workspace_id: { type: string, format: uuid }
+        series_id: { type: [string, 'null'], format: uuid }
+        series_name: { type: [string, 'null'] }
+        parent_content_id: { type: [string, 'null'], format: uuid }
+        title: { type: string }
+        content_type: { type: string, enum: [education, general, viral] }
+        hook_type: { type: [string, 'null'] }
+        script_dsl: { type: string }
+        status: { $ref: '#/components/schemas/ContentStatus' }
+        version: { type: integer, minimum: 1 }
+        drive_folder_id: { type: [string, 'null'] }
+        latest_validation_score: { type: [integer, 'null'] }
+        latest_validation_passed: { type: [boolean, 'null'] }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+
+    CreateMasterContentRequest:
+      type: object
+      required: [title, content_type]
+      properties:
+        workspace_id: { type: string, format: uuid }
+        series_id: { type: [string, 'null'], format: uuid }
+        parent_content_id: { type: [string, 'null'], format: uuid }
+        title: { type: string, minLength: 3, maxLength: 200 }
+        content_type: { type: string, enum: [education, general, viral] }
+        hook_type: { type: string }
+        script_dsl: { type: string }
+
+    UpdateMasterContentRequest:
+      type: object
+      required: [version]
+      properties:
+        version: { type: integer, minimum: 1 }
+        series_id: { type: [string, 'null'], format: uuid }
+        title: { type: string, minLength: 3, maxLength: 200 }
+        content_type: { type: string, enum: [education, general, viral] }
+        hook_type: { type: string }
+        script_dsl: { type: string }
+        status: { $ref: '#/components/schemas/ContentStatus' }
+
+    DriveAsset:
+      type: object
+      required: [id, master_content_id, drive_file_id, file_name, asset_role, mime_type, last_synced_at]
+      properties:
+        id: { type: string, format: uuid }
+        master_content_id: { type: string, format: uuid }
+        drive_file_id: { type: string }
+        file_name: { type: string }
+        asset_role: { type: string, enum: [script_md, raw_video, final_vertical, thumbnail] }
+        mime_type: { type: string }
+        file_size_bytes: { type: integer }
+        thumbnail_url: { type: [string, 'null'] }
+        last_synced_at: { type: string, format: date-time }
+
+    ParseDiagnostic:
+      type: object
+      required: [code, line_number, message]
+      properties:
+        code: { type: string }
+        line_number: { type: integer }
+        message: { type: string }
+
+    ValidationIssue:
+      type: object
+      required: [rule_id, severity, message, citation, reference_path, verification_status]
+      properties:
+        rule_id: { type: string }
+        rule_name: { type: string }
+        severity: { $ref: '#/components/schemas/ValidationSeverity' }
+        verification_status: { type: string, enum: [Verified, '[UNVERIFIED]'] }
+        line_start: { type: [integer, 'null'] }
+        line_end: { type: [integer, 'null'] }
+        message: { type: string }
+        measured_detail: { type: [string, 'null'] }
+        citation: { type: string }
+        reference_path: { type: string }
+
+    ValidationRunResult:
+      type: object
+      required: [id, master_content_id, validator_type, ruleset_version, score, passed, issues, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        master_content_id: { type: string, format: uuid }
+        validator_type: { type: string, enum: [dsl, ui_safe_zone] }
+        ruleset_version: { type: string }
+        score: { type: integer, minimum: 0, maximum: 100 }
+        passed: { type: boolean }
+        hard_failure_count: { type: integer }
+        guideline_count: { type: integer }
+        evaluated_rule_count: { type: integer }
+        parse_diagnostics:
+          type: array
+          items:
+            $ref: '#/components/schemas/ParseDiagnostic'
+        issues:
+          type: array
+          items:
+            $ref: '#/components/schemas/ValidationIssue'
+        created_at: { type: string, format: date-time }
+
+    BatchScheduleRequest:
+      type: object
+      required: [base_start_time, variant_ids]
+      properties:
+        base_start_time: { type: string, format: date-time }
+        stagger_min_minutes: { type: integer, default: 15, minimum: 5 }
+        stagger_max_minutes: { type: integer, default: 45, maximum: 180 }
+        variant_ids:
+          type: array
+          minItems: 1
+          items: { type: string, format: uuid }
+
+    BatchScheduleResponse:
+      type: object
+      required: [job_id, scheduled_slots]
+      properties:
+        job_id: { type: string }
+        scheduled_slots:
+          type: array
+          items:
+            type: object
+            required: [variant_id, scheduled_at, applied_delay_minutes]
+            properties:
+              variant_id: { type: string, format: uuid }
+              scheduled_at: { type: string, format: date-time }
+              applied_delay_minutes: { type: integer }
+
+    AsyncJobReceipt:
+      type: object
+      required: [job_id, queue, status]
+      properties:
+        job_id: { type: string }
+        queue: { type: string }
+        status: { type: string, enum: [queued, processing, completed, failed] }
+
+    SocialComment:
+      type: object
+      required: [id, platform_variant_id, body, sentiment, sentiment_confidence, flagged_for_dsl_review]
+      properties:
+        id: { type: string, format: uuid }
+        platform_variant_id: { type: string, format: uuid }
+        author_name: { type: string }
+        body: { type: string }
+        sentiment: { $ref: '#/components/schemas/SentimentLabel' }
+        sentiment_confidence: { type: number, minimum: 0, maximum: 1 }
+        flagged_for_dsl_review: { type: boolean }
+
+    AnalyticsOverview:
+      type: object
+      required: [avg_retention_1s, avg_retention_3s, avg_retention_midpoint, avg_completion_rate, evidence_notes]
+      properties:
+        avg_retention_1s: { type: number }
+        avg_retention_3s: { type: number }
+        avg_retention_midpoint: { type: number }
+        avg_completion_rate: { type: number }
+        evidence_notes:
+          type: array
+          items: { type: string }
+
+    HookMatrixRow:
+      type: object
+      required: [hook_type, sample_size, avg_retention_3s, avg_completion_rate]
+      properties:
+        hook_type: { type: string }
+        sample_size: { type: integer }
+        avg_retention_3s: { type: number }
+        avg_completion_rate: { type: number }
+
+    SeriesBenchmarkRow:
+      type: object
+      required: [series_id, series_name, published_count, avg_views, avg_completion_rate, recommendation]
+      properties:
+        series_id: { type: string, format: uuid }
+        series_name: { type: string }
+        published_count: { type: integer }
+        avg_views: { type: number }
+        avg_completion_rate: { type: number }
+        recommendation: { type: string, enum: [continue, pivot, pause] }
+
+    SentimentGapRow:
+      type: object
+      required: [master_content_id, title, views, negative_sentiment_ratio, diagnostic_flag]
+      properties:
+        master_content_id: { type: string, format: uuid }
+        title: { type: string }
+        views: { type: integer }
+        negative_sentiment_ratio: { type: number }
+        diagnostic_flag: { type: string }

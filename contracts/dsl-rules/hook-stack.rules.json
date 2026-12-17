@@ -1,0 +1,88 @@
+{
+  "schema_version": "1.0.0",
+  "ruleset_id": "short-form-hook-stack",
+  "content_type": "all",
+  "index_reference": "docs/references/INDEX.md",
+  "rules": [
+    {
+      "id": "RULE-HOOK-001",
+      "ref_id": "REF-HOOK-01",
+      "verification_status": "Verified",
+      "name": "Mandatory Opening Hook Block (0–3s Window)",
+      "severity": "HARD_RULE",
+      "weight": 30,
+      "check": {
+        "type": "require_opening_block",
+        "target_block": "HOOK",
+        "max_start_sec": 0.0,
+        "max_end_sec": 3.5
+      },
+      "message": "Naskah wajib diawali blok [HOOK] pada 0.0–3.0 detik pertama untuk mengamankan perhatian awal sebelum penonton menggeser layar.",
+      "citation": "Google / Kantar (2021–2026). ABCDs of Effective Video Ads & YouTube Shorts — Attention Principle; TikTok For Business Creative Best Practices.",
+      "reference_path": "docs/references/papers/short-form-hook-retention.md"
+    },
+    {
+      "id": "RULE-HOOK-002",
+      "ref_id": "REF-HOOK-01",
+      "verification_status": "Verified",
+      "name": "Explicit Closing Direction / Call-to-Action",
+      "severity": "HARD_RULE",
+      "weight": 20,
+      "check": {
+        "type": "require_any_block",
+        "accepted_blocks": ["CTA", "RECAP/CTA", "RECAP_CTA"]
+      },
+      "message": "Naskah wajib menutup alur dengan blok [CTA] atau [RECAP/CTA] agar penonton mendapat arahan langkah berikutnya yang jelas.",
+      "citation": "Google Ads Help (2026). About the ABCDs of Effective Video Ads — Direction Principle.",
+      "reference_path": "docs/references/papers/short-form-hook-retention.md"
+    },
+    {
+      "id": "RULE-HOOK-003",
+      "ref_id": "REF-HOOK-02",
+      "verification_status": "Verified",
+      "name": "Dual Audio-Visual Trigger in Opening Hook",
+      "severity": "GUIDELINE",
+      "weight": 20,
+      "check": {
+        "type": "require_hook_modality_cues",
+        "target_block": "HOOK",
+        "required_submarkers": ["visual:", "verbal:"]
+      },
+      "message": "Blok [HOOK] disarankan mendefinisikan pemicu visual ('visual:') dan verbal ('verbal:') secara eksplisit agar pembuka kuat baik dengan maupun tanpa suara.",
+      "citation": "TikTok For Business (2026). Creative Best Practices for Top-Performing Ads — Multi-Modal 3s Hook.",
+      "reference_path": "docs/references/papers/short-form-hook-retention.md"
+    },
+    {
+      "id": "RULE-HOOK-004",
+      "ref_id": "REF-HOOK-03",
+      "verification_status": "[UNVERIFIED]",
+      "name": "Three-Layer Micro-Retention Hook Stack (0.0–0.5s / 0.5–1.5s / 1.5–3.0s) [UNVERIFIED]",
+      "severity": "GUIDELINE",
+      "weight": 15,
+      "check": {
+        "type": "require_hook_modality_cues",
+        "target_block": "HOOK",
+        "required_submarkers": ["visual:", "verbal:", "context:"]
+      },
+      "message": "[UNVERIFIED Heuristic] Dekomposisi penuh 3 lapis hook (visual 0–0.5s, verbal 0.5–1.5s, context lock 1.5–3.0s) belum lengkap; uji A/B pada Hook Performance Matrix.",
+      "citation": "[UNVERIFIED] Internal Micro-Retention Hook Stack Heuristic derived from Google ABCD & TikTok 3s Retention Window.",
+      "reference_path": "docs/references/papers/short-form-hook-retention.md"
+    },
+    {
+      "id": "RULE-HOOK-005",
+      "ref_id": "REF-HOOK-03",
+      "verification_status": "[UNVERIFIED]",
+      "name": "Opening Headline Density Cap (5–12 Words) [UNVERIFIED]",
+      "severity": "GUIDELINE",
+      "weight": 15,
+      "check": {
+        "type": "max_words_per_block",
+        "target_block": "VISUAL_TEXT",
+        "max_words": 12
+      },
+      "message": "[UNVERIFIED Heuristic] Teks headline di layar melebihi 12 kata dalam satu blok; padatkan menjadi 5–8 kata kunci agar terbaca dalam <1.5 detik.",
+      "citation": "[UNVERIFIED] Short-Form On-Screen Headline Density Heuristic (see docs/references/INDEX.md REF-HOOK-03).",
+      "reference_path": "docs/references/papers/short-form-hook-retention.md"
+    }
+  ]
+}

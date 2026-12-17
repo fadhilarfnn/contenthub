@@ -1,0 +1,169 @@
+// ============================================================
+// File      : models.go
+// Proyek    : ContentHub (apps/api-go/internal/library)
+// Deskripsi : Model domain & validasi input murni untuk Series, MasterContent, dan Audit DSL
+// Dibuat    : scaffoldev v0.2.0, 2026-12-16
+// ============================================================
+
+package library
+
+import (
+	"errors"
+	"regexp"
+	"strings"
+	"time"
+)
+
+// DefaultWorkspaceID adalah UUID deterministik workspace lokal tunggal saat mode tanpa login.
+const DefaultWorkspaceID = "00000000-0000-0000-0000-000000000001"
+
+var (
+	ErrNotFound      = errors.New("resource not found")
+	ErrInvalidInput  = errors.New("invalid input")
+	uuidPattern      = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+	allowedTypes     = map[string]bool{"education": true, "general": true, "viral": true}
+	allowedPlatforms = map[string]bool{"tiktok": true, "youtube_shorts": true, "instagram_reels": true}
+	allowedStatuses  = map[string]bool{
+		"idea":              true,
+		"drafting_dsl":      true,
+		"validation_passed": true,
+		"production":        true,
+		"ui_check":          true,
+		"scheduled":         true,
+		"published":         true,
+		"analyzed":          true,
+		"failed":            true,
+	}
+)
+
+type Series struct {
+	ID            string    `json:"id"`
+	WorkspaceID   string    `json:"workspace_id"`
+	Name          string    `json:"name"`
+	Description   string    `json:"description,omitempty"`
+	DriveFolderID *string   `json:"drive_folder_id,omitempty"`
+	CreatedAt     time.Time `json:"created_at"`
+}
+
+type CreateSeriesInput struct {
+	WorkspaceID string `json:"workspace_id"`
+	Name        string `json:"name"`
+	Description string `json:"description"`
+}
+
+type MasterContent struct {
+	ID                     string    `json:"id"`
+	WorkspaceID            string    `json:"workspace_id"`
+	SeriesID               *string   `json:"series_id"`
+	SeriesName             *string   `json:"series_name,omitempty"`
+	ParentContentID        *string   `json:"parent_content_id"`
+	Title                  string    `json:"title"`
+	ContentType            string    `json:"content_type"`
+	HookType               *string   `json:"hook_type"`
+	ScriptDSL              string    `json:"script_dsl"`
+	Status                 string    `json:"status"`
+	DriveFolderID          *string   `json:"drive_folder_id"`
+	LatestValidationScore  *int      `json:"latest_validation_score,omitempty"`
+	LatestValidationPassed *bool     `json:"latest_validation_passed,omitempty"`
+	CreatedAt              time.Time `json:"created_at"`
+	UpdatedAt              time.Time `json:"updated_at"`
+}
+
+type CreateContentInput struct {
+	WorkspaceID     string  `json:"workspace_id"`
+	SeriesID        *string `json:"series_id"`
+	ParentContentID *string `json:"parent_content_id"`
+	Title           string  `json:"title"`
+	ContentType     string  `json:"content_type"`
+	HookType        *string `json:"hook_type"`
+	ScriptDSL       string  `json:"script_dsl"`
+}
+
+type UpdateContentInput struct {
+	SeriesID    *string `json:"series_id"`
+	HasSeriesID bool    `json:"-"`
+	Title       *string `json:"title"`
+	ContentType *string `json:"content_type"`
+	HookType    *string `json:"hook_type"`
+	ScriptDSL   *string `json:"script_dsl"`
+	Status      *string `json:"status"`
+}
+
+type ParseDiagnostic struct {
+	Code       string `json:"code"`
+	LineNumber int    `json:"line_number"`
+	Message    string `json:"message"`
+}
+
+type ValidationIssue struct {
+	RuleID             string  `json:"rule_id"`
+	RuleName           string  `json:"rule_name,omitempty"`
+	Severity           string  `json:"severity"`
+	VerificationStatus string  `json:"verification_status"`
+	LineStart          *int    `json:"line_start"`
+	LineEnd            *int    `json:"line_end"`
+	Message            string  `json:"message"`
+	MeasuredDetail     *string `json:"measured_detail,omitempty"`
+	Citation           string  `json:"citation"`
+	ReferencePath      string  `json:"reference_path"`
+}
+
+type ValidationRunResult struct {
+	ID                 string            `json:"id"`
+	MasterContentID    string            `json:"master_content_id"`
+	ValidatorType      string            `json:"validator_type"`
+	RulesetVersion     string            `json:"ruleset_version"`
+	Score              int               `json:"score"`
+	Passed             bool              `json:"passed"`
+	HardFailureCount   int               `json:"hard_failure_count"`
+	GuidelineCount     int               `json:"guideline_count"`
+	EvaluatedRuleCount int               `json:"evaluated_rule_count,omitempty"`
+	ParseDiagnostics   []ParseDiagnostic `json:"parse_diagnostics,omitempty"`
+	Issues             []ValidationIssue `json:"issues"`
+	CreatedAt          time.Time         `json:"created_at"`
+}
+
+func IsValidUUID(value string) bool {
+	return uuidPattern.MatchString(strings.TrimSpace(value))
+}
+
+func ResolveWorkspaceID(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return DefaultWorkspaceID, nil
+	}
+	if !IsValidUUID(trimmed) {
+		return "", ErrInvalidInput
+	}
+	return trimmed, nil
+}
+
+func ValidateContentType(raw string) (string, error) {
+	normalized := strings.ToLower(strings.TrimSpace(raw))
+	if normalized == "" {
+		return "education", nil
+	}
+	if !allowedTypes[normalized] {
+		return "", ErrInvalidInput
+	}
+	return normalized, nil
+}
+
+func ValidateStatus(raw string) (string, error) {
+	normalized := strings.ToLower(strings.TrimSpace(raw))
+	if !allowedStatuses[normalized] {
+		return "", ErrInvalidInput
+	}
+	return normalized, nil
+}
+
+func ValidatePlatform(raw string) (string, error) {
+	normalized := strings.ToLower(strings.TrimSpace(raw))
+	if normalized == "" {
+		return "tiktok", nil
+	}
+	if !allowedPlatforms[normalized] {
+		return "", ErrInvalidInput
+	}
+	return normalized, nil
+}

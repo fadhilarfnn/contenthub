@@ -1,0 +1,122 @@
+name: content-hub
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: contenthub-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-contenthub}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me-db-password}
+      POSTGRES_DB: ${POSTGRES_DB:-contenthub_db}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./apps/api-go/internal/db/migrations:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-contenthub} -d ${POSTGRES_DB:-contenthub_db}"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    networks:
+      - contenthub-net
+
+  redis:
+    image: redis:7-alpine
+    container_name: contenthub-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    networks:
+      - contenthub-net
+
+  api-go:
+    build:
+      context: .
+      dockerfile: apps/api-go/Dockerfile
+    container_name: contenthub-api
+    restart: unless-stopped
+    env_file:
+      - .env.example
+    ports:
+      - "${API_PORT:-8080}:8080"
+    volumes:
+      - ./contracts/dsl-rules:/app/contracts/dsl-rules:ro
+      - ./docs/references:/app/docs/references:ro
+    command: ["/app/api"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - contenthub-net
+
+  worker-go:
+    build:
+      context: .
+      dockerfile: apps/api-go/Dockerfile
+    container_name: contenthub-worker
+    restart: unless-stopped
+    env_file:
+      - .env.example
+    volumes:
+      - ./contracts/dsl-rules:/app/contracts/dsl-rules:ro
+      - ./docs/references:/app/docs/references:ro
+    command: ["/app/worker"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      media-worker:
+        condition: service_started
+    networks:
+      - contenthub-net
+
+  media-worker:
+    build:
+      context: services/media-worker-py
+      dockerfile: Dockerfile
+    container_name: contenthub-media-worker
+    restart: unless-stopped
+    env_file:
+      - .env.example
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./contracts/dsl-rules:/app/contracts/dsl-rules:ro
+    networks:
+      - contenthub-net
+
+  web:
+    build:
+      context: .
+      dockerfile: apps/web/Dockerfile.dev
+    container_name: contenthub-web
+    restart: unless-stopped
+    env_file:
+      - .env.example
+    ports:
+      - "${WEB_PORT:-3000}:3000"
+    depends_on:
+      - api-go
+    networks:
+      - contenthub-net
+
+volumes:
+  postgres_data:
+  redis_data:
+
+networks:
+  contenthub-net:
+    driver: bridge

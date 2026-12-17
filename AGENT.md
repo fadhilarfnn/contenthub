@@ -1,0 +1,65 @@
+# AGENT.md — ContentHub Architecture & Engineering Rules
+
+## 1. Tujuan Sistem
+Aplikasi Content Management multi-akun dan multi-platform dengan:
+- **Dashboard analitik berbasis bukti** (*Micro-Retention Checkpoints*, *Hook Performance Matrix*, *Content Series Benchmark*, *Sentiment-to-Retention Gap*).
+- **Pustaka Konten** (`Series` -> `MasterContent` -> `PlatformVariant`) dengan dukungan *repurposing pipeline* (`parent_content_id`).
+- **Google Drive sebagai storage aset utama** (hanya metadata, `file_id`, `mime_type`, dan `thumbnail_url` yang disimpan di PostgreSQL).
+- **DSL Validator deterministik** (memuat aturan pedagogi Richard E. Mayer, *Hook Stack* 0–3 detik, dan *Platform Safe Zone*) dengan *citation metadata* yang dapat diaudit.
+- **Automation Worker** (*batch upload* terjadwal dengan *staggered delay*, manajemen komentar, dan klasifikasi sentimen lokal).
+
+## 2. Arsitektur & Batas Modul (Strict Boundaries)
+- **Single Source of Truth API:** Semua perubahan endpoint di backend Express TypeScript (`server.ts`, `server/`) WAJIB memperbarui `contracts/openapi.yaml` terlebih dahulu, lalu menyinkronkan tipe di `apps/web/src/lib/api/openapi.types.ts`. Dilarang menulis tipe request/response manual yang menyimpang dari kontrak OpenAPI.
+- **Unified Runtime (`npm run dev`):** Satu perintah `npm run dev` (`tsx server.ts`) menyalakan frontend Vite + React dan REST API Express (`/api/v1/*`) secara bersamaan di port `3000` tanpa menjalankan proses Go, Rust CLI, atau PostgreSQL lokal.
+- **DSL Logic Isolation (WASM Server & Browser):** Semua parsing dan evaluasi naskah berasal dari `packages/dsl-rust` yang dikompilasi ke WebAssembly (`apps/web/src/lib/wasm/contenthub_dsl_bg.wasm`). Baik server Express (`server/dslWasm.ts`) maupun browser mengonsumsi modul WASM yang sama secara deterministik 1:1.
+- **Ruleset as Data:** Dilarang melakukan *hardcode* aturan validasi, bobot, batas piksel, atau sitasi di dalam file `.rs`, `.ts`, `.go`, atau `.py`. Semua aturan wajib dibaca langsung dari `contracts/dsl-rules/*.json`.
+- **PostgreSQL Online & Migrasi Otomatis:** Koneksi database menggunakan variabel lingkungan `DATABASE_URL` (PostgreSQL online) melalui `server/db.ts` dengan query terparameterisasi 100% dan menjalankan file migrasi SQL eksisting (`apps/api-go/internal/db/migrations/*.sql`) secara idempoten. Bila `DATABASE_URL` belum diatur atau database tidak terjangkau, server tetap hidup dan mengembalikan HTTP `503` (`DATABASE_UNAVAILABLE`) agar antarmuka web serta Validator WASM lokal tetap dapat dibuka.
+- **Direktori Referensi/Tahap Lanjut (`apps/api-go/`, `services/media-worker-py/`):** Tetap dipertahankan sebagai cetak biru arsitektur worker/adapter multi-platform (Token Vault AES-256-GCM, `SocialPlatformAdapter`, Asynq queue, pemeriksaan frame video) tanpa dijalankan pada runtime dev/produksi utama saat ini.
+
+## 3. Aturan Keamanan & Storage
+- **Autentikasi Google & Fail-Closed Access Control:**
+  - Login aplikasi menggunakan **Google Identity Services** (tombol *Sign in with Google*, mode popup). Server membaca `GOOGLE_CLIENT_ID` dari env dan mengirimkannya ke frontend lewat endpoint publik `GET /api/auth/config`.
+  - Verifikasi ID token Google dilakukan di server (`server/auth.ts`) menggunakan `google-auth-library` (memeriksa tanda tangan kriptografis, `aud`, `iss`, `exp`, serta mewajibkan `email_verified === true`).
+  - Hanya email yang tercantum di env `ALLOWED_EMAILS` (dipisah koma, abaikan spasi dan huruf besar/kecil) yang diizinkan masuk dengan hak akses setara; email lain ditolak dengan HTTP `403` (`"Email ini belum terdaftar"`).
+  - Sesi disimpan dalam cookie bertanda tangan HMAC-SHA256 menggunakan env `SESSION_SECRET` dengan atribut `HttpOnly`, `Secure`, `SameSite=None`, dan masa berlaku terbatas. Seluruh permintaan pengubah data (`POST`, `PUT`, `PATCH`, `DELETE`) dilindungi dari CSRF melalui validasi `Origin` + header `X-CSRF-Token` yang terikat pada sesi.
+  - Seluruh endpoint `/api/v1/*` wajib terautentikasi di server (mengembalikan HTTP `401` bila belum login). Jika salah satu dari `GOOGLE_CLIENT_ID`, `ALLOWED_EMAILS`, atau `SESSION_SECRET` kosong, sistem wajib **fail closed** (menolak akses tanpa nilai default, tanpa bypass dev, dan tidak pernah mencetak nilai secret).
+- **Token Vault:** Semua OAuth `access_token` dan `refresh_token` akun sosial media dan Google Drive WAJIB dienkripsi dengan **AES-256-GCM** sebelum disimpan ke PostgreSQL.
+- **Google Drive Sync:** Jangan memanggil Google Drive API `files.list` langsung saat user membuka halaman Pustaka Konten. Layani query dari PostgreSQL (`drive_assets`) dan sinkronkan metadata melalui worker.
+- **Staggered Upload:** *Batch upload* ke multi-akun wajib menyertakan jeda acak (*staggered delay* 15–45 menit) yang dikonfigurasi di `internal/scheduler/` untuk menghindari *rate-limit* atau *spam flag*.
+
+## 4. Konvensi Kualitas Kode per Bahasa
+- **TypeScript (Frontend & Express Backend):** Mode `strict: true` (`tsc --noEmit` tanpa `any` implisit). Backend Express (`server/`) wajib memisahkan autentikasi & proteksi CSRF (`auth.ts`), validasi domain (`validation.ts`), jembatan WASM (`dslWasm.ts`), koneksi/migrasi DB (`db.ts`), repository SQL terparameterisasi (`repository.ts`), dan router HTTP (`app.ts`).
+- **Rust:** Pertahankan `packages/dsl-rust` bebas dari I/O jaringan atau koneksi database (*pure function*) agar hasil kompilasi WASM di `apps/web/src/lib/wasm/` berjalan identik di Node.js maupun browser.
+- **Go / Python (Modul Arsip & Tahap Lanjut):** Bila suatu saat diaktifkan kembali, patuhi *explicit error wrapping* dan batas isolasi tanpa akses langsung antar-service.
+
+## 5. Evidence-First & Autonomous Source Verification
+- **No Unverified Claims:** Dilarang menulis aturan validasi (`contracts/dsl-rules/*.json`), rumus metrik analitik, atau spesifikasi batas platform (*safe zone*, *rate limit*, OAuth scope) berdasarkan asumsi/memori internal semata.
+- **Auto-Fetch & Download Protocol:** Jika sebuah aturan, rumus, atau spesifikasi teknis belum memiliki rujukan yang jelas di `docs/references/`:
+  1. Agent WAJIB mencari sumber primer yang kredibel (dokumentasi resmi platform, jurnal/buku ilmiah peer-reviewed, atau standar industri).
+  2. Unduh/simpan dokumen referensi (PDF resmi, aset overlay resmi, atau markdown hasil ekstraksi dokumentasi primer) ke dalam `docs/references/papers/` atau `docs/references/platform-specs/`.
+  3. Catat metadata lengkapnya di `docs/references/INDEX.md` (Ref ID, Kategori, Judul, Penulis/Organisasi, Tahun, URL Asli, File Lokal, Tanggal Akses, Status Verifikasi, dan pemakaian di codebase).
+  4. Jika sumber primer tidak dapat diakses/diunduh secara penuh tanpa otentikasi interaktif, agent WAJIB menandai aturan/parameter tersebut sebagai `[UNVERIFIED]` di `docs/references/INDEX.md` serta metadata aturan terkait.
+- **Citation Mapping:** Setiap entri aturan di `contracts/dsl-rules/*.json` wajib menyertakan field `citation` dan `reference_path` yang mengarah ke file di `docs/references/`.
+
+## 6. Clean Code & Software Engineering Literature Standards
+Setiap kode yang dihasilkan di seluruh monorepo (`apps/`, `packages/`, `services/`) WAJIB mematuhi prinsip rekayasa perangkat lunak standar berikut:
+- **Robert C. Martin — *Clean Code* & *Clean Architecture***
+  - **Penamaan Deskriptif:** Nama fungsi, variabel, dan tipe harus mencerminkan *intent* bisnis tanpa singkatan ambigu.
+  - **Small & Single-Responsibility Functions:** Satu fungsi mengerjakan satu tugas utama (*Do One Thing*) dan ringkas tanpa *deep nesting* (gunakan *early return / guard clauses*).
+  - **Dependency Rule:** Dependensi selalu mengarah ke dalam (lapisan domain/core logic tidak boleh bergantung langsung pada framework HTTP, database driver, atau SDK pihak ketiga).
+- **Martin Fowler — *Refactoring: Improving the Design of Existing Code***
+  - Hindari duplikasi logika (*DRY*) pada batas yang masuk akal, dan pecah fungsi panjang (*Long Function*) atau parameter berlebihan (*Long Parameter List*) menjadi struct/DTO yang eksplisit.
+- **John Ousterhout — *A Philosophy of Software Design***
+  - Rancang *deep modules*: antarmuka (interface/API) sesederhana mungkin, sementara kompleksitas teknis (enkripsi AES-256-GCM, *staggered jitter*, retry, caching Drive) disembunyikan rapi di dalam implementasi modul.
+- **Andrew Hunt & David Thomas — *The Pragmatic Programmer***
+  - Terapkan **Orthogonality**: perubahan pada satu `SocialPlatformAdapter` (misal TikTok) tidak boleh memengaruhi adapter lain atau *core scheduler*.
+- **Error Handling & Testability:**
+  - Tidak ada *silent failure* atau blok `catch` kosong.
+  - Setiap *business logic* inti wajib disertai *unit test* deterministik yang menguji *happy path*, *boundary cases*, dan *error cases*.
+
+## 7. Required Agent Skill & Scaffolding Standard
+- **Primary Skill:** Agent WAJIB menggunakan skill **`scafoldev`** (`scaffoldev` v0.2.0: `web-build` & `web-design`) dari repositori resmi **`https://github.com/rasyiq03/web-dev-skills`** sebagai standar utama untuk proses *scaffolding* proyek, pembuatan struktur direktori/modul baru, pencatatan keputusan desain (`.ScaffolDev/`), dan *boilerplate generation* di monorepo ini.
+- **Kepatuhan Eksekusi:**
+  1. Sebelum membuat struktur folder, modul backend/frontend, atau file konfigurasi baru, muat dan ikuti instruksi serta konvensi dari skill **`scafoldev`** (`https://github.com/rasyiq03/web-dev-skills`).
+  2. Jika skill `scafoldev` belum terpasang di environment lokal agent, agent WAJIB mengambilnya dari `https://github.com/rasyiq03/web-dev-skills` (dan menautkannya ke `.agents/skills/` atau melaporkan langkah instalasinya) sebelum memulai *scaffolding*.
+  3. Pastikan seluruh hasil *scaffolding* tetap mematuhi batas arsitektur pada Bagian 2 (`AGENT.md`), standar *Evidence-First* (Bagian 5), dan *Clean Code* (Bagian 6).

@@ -1,0 +1,43 @@
+# ============================================================
+# File      : decisions.yaml
+# Proyek    : ContentHub (apps/web/.ScaffolDev)
+# Deskripsi : Catatan keputusan desain ScaffolDev (style: data-utility, palette: slate-light)
+# Dibuat    : scaffoldev v0.2.0, 2026-12-16
+# ============================================================
+
+project:
+  name: ContentHub
+  slug: content-hub
+  site_type: dashboard
+  languages: [id]
+  phase: 0-foundation
+
+selected_direction:
+  id: dir-1
+  style: data-utility
+  palette: slate-light
+  colors:
+    ink: "#0F172A"
+    paper: "#F8FAFC"
+    accent: "#1D4ED8"
+    muted: "#475569"
+    accent_ink: "#FFFFFF"
+  type_pairing: public-sans-plex-mono
+  fonts:
+    display: "Public Sans"
+    body: "Public Sans"
+    mono: "IBM Plex Mono"
+  motion: low
+  register:
+    id: Anda
+
+decisions:
+  - id: d-style-1
+    rule: "Gaya Data Utility: antarmuka padat, netral, border 1px tanpa bayangan berlebihan, warna semantik hanya untuk status."
+    rationale: "Tim produksi konten multi-akun membaca tabel naskah, skor retensi, dan piksel safe zone sepanjang hari kerja."
+  - id: d-typo-1
+    rule: "Public Sans untuk struktur navigasi & teks, IBM Plex Mono tabular-nums untuk skor, piksel, timestamp, dan ID aturan."
+    rationale: "Menjaga perataan vertikal kolom metrik dan kode aturan DSL (RULE-EDU-*, RULE-SAFE-*)."
+  - id: d-data-1
+    rule: "Seluruh aturan validasi dibaca langsung dari contracts/dsl-rules/*.json dan tipe API berasal dari contracts/openapi.yaml."
+    rationale: "Mematuhi batas arsitektur Bagian 2 & Bagian 5 AGENT.md (Single Source of Truth & Evidence-First)."

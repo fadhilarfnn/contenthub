@@ -1,0 +1,6 @@
+{
+  "name": "ContentHub",
+  "description": "Multi-account, multi-platform content management workspace with deterministic evidence-linked DSL & UI Safe Zone validation, Google Drive metadata sync, and OpenAPI contract explorer.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,587 @@
+// ============================================================
+// File      : repository.go
+// Proyek    : ContentHub (apps/api-go/internal/library)
+// Deskripsi : Repository PostgreSQL berbasis pgxpool dengan query terparameterisasi 100%
+// Dibuat    : scaffoldev v0.2.0, 2026-12-16
+// ============================================================
+
+package library
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+type Repository struct {
+	pool *pgxpool.Pool
+}
+
+func NewRepository(pool *pgxpool.Pool) *Repository {
+	return &Repository{pool: pool}
+}
+
+func (r *Repository) Ping(ctx context.Context) error {
+	return r.pool.Ping(ctx)
+}
+
+func (r *Repository) EnsureDefaultWorkspace(ctx context.Context) error {
+	const query = `
+		INSERT INTO workspaces (id, name)
+		VALUES ($1, $2)
+		ON CONFLICT (id) DO NOTHING
+	`
+	_, err := r.pool.Exec(ctx, query, DefaultWorkspaceID, "ContentHub Default Workspace")
+	if err != nil {
+		return fmt.Errorf("library.EnsureDefaultWorkspace: %w", err)
+	}
+	return nil
+}
+
+func (r *Repository) ListSeries(ctx context.Context, workspaceID string) ([]Series, error) {
+	const query = `
+		SELECT id::text, workspace_id::text, name, COALESCE(description, ''), drive_folder_id, created_at
+		FROM series
+		WHERE workspace_id = $1
+		ORDER BY created_at DESC
+	`
+	rows, err := r.pool.Query(ctx, query, workspaceID)
+	if err != nil {
+		return nil, fmt.Errorf("library.ListSeries: %w", err)
+	}
+	defer rows.Close()
+
+	items := make([]Series, 0)
+	for rows.Next() {
+		var s Series
+		if err := rows.Scan(&s.ID, &s.WorkspaceID, &s.Name, &s.Description, &s.DriveFolderID, &s.CreatedAt); err != nil {
+			return nil, fmt.Errorf("library.ListSeries.Scan: %w", err)
+		}
+		items = append(items, s)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("library.ListSeries.Rows: %w", err)
+	}
+	return items, nil
+}
+
+func (r *Repository) CreateSeries(ctx context.Context, input CreateSeriesInput) (Series, error) {
+	name := strings.TrimSpace(input.Name)
+	if len(name) < 2 || len(name) > 150 {
+		return Series{}, fmt.Errorf("%w: nama seri harus 2–150 karakter", ErrInvalidInput)
+	}
+	wsID, err := ResolveWorkspaceID(input.WorkspaceID)
+	if err != nil {
+		return Series{}, fmt.Errorf("%w: workspace_id tidak valid", ErrInvalidInput)
+	}
+
+	const query = `
+		INSERT INTO series (workspace_id, name, description)
+		VALUES ($1, $2, NULLIF($3, ''))
+		RETURNING id::text, workspace_id::text, name, COALESCE(description, ''), drive_folder_id, created_at
+	`
+	var created Series
+	err = r.pool.QueryRow(ctx, query, wsID, name, strings.TrimSpace(input.Description)).
+		Scan(&created.ID, &created.WorkspaceID, &created.Name, &created.Description, &created.DriveFolderID, &created.CreatedAt)
+	if err != nil {
+		return Series{}, fmt.Errorf("library.CreateSeries: %w", err)
+	}
+	return created, nil
+}
+
+func (r *Repository) ListContents(
+	ctx context.Context,
+	workspaceID string,
+	seriesID string,
+	status string,
+) ([]MasterContent, error) {
+	const query = `
+		SELECT
+			mc.id::text,
+			mc.workspace_id::text,
+			mc.series_id::text,
+			s.name,
+			mc.parent_content_id::text,
+			mc.title,
+			mc.content_type,
+			mc.hook_type,
+			mc.script_dsl,
+			mc.status::text,
+			mc.drive_folder_id,
+			vr.score,
+			vr.passed,
+			mc.created_at,
+			mc.updated_at
+		FROM master_contents mc
+		LEFT JOIN series s ON s.id = mc.series_id
+		LEFT JOIN LATERAL (
+			SELECT score, passed
+			FROM validation_runs
+			WHERE master_content_id = mc.id
+			ORDER BY created_at DESC
+			LIMIT 1
+		) vr ON TRUE
+		WHERE mc.workspace_id = $1
+		  AND ($2::uuid IS NULL OR mc.series_id = $2::uuid)
+		  AND ($3::text IS NULL OR mc.status::text = $3::text)
+		ORDER BY mc.updated_at DESC
+	`
+
+	var seriesArg *string
+	if strings.TrimSpace(seriesID) != "" {
+		if !IsValidUUID(seriesID) {
+			return nil, fmt.Errorf("%w: series_id tidak valid", ErrInvalidInput)
+		}
+		trimmed := strings.TrimSpace(seriesID)
+		seriesArg = &trimmed
+	}
+
+	var statusArg *string
+	if strings.TrimSpace(status) != "" {
+		validStatus, err := ValidateStatus(status)
+		if err != nil {
+			return nil, fmt.Errorf("%w: status konten tidak valid", ErrInvalidInput)
+		}
+		statusArg = &validStatus
+	}
+
+	rows, err := r.pool.Query(ctx, query, workspaceID, seriesArg, statusArg)
+	if err != nil {
+		return nil, fmt.Errorf("library.ListContents: %w", err)
+	}
+	defer rows.Close()
+
+	items := make([]MasterContent, 0)
+	for rows.Next() {
+		item, err := scanMasterContent(rows)
+		if err != nil {
+			return nil, fmt.Errorf("library.ListContents.Scan: %w", err)
+		}
+		items = append(items, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("library.ListContents.Rows: %w", err)
+	}
+	return items, nil
+}
+
+func (r *Repository) GetContent(ctx context.Context, id string) (MasterContent, error) {
+	if !IsValidUUID(id) {
+		return MasterContent{}, fmt.Errorf("%w: id konten tidak valid", ErrInvalidInput)
+	}
+
+	const query = `
+		SELECT
+			mc.id::text,
+			mc.workspace_id::text,
+			mc.series_id::text,
+			s.name,
+			mc.parent_content_id::text,
+			mc.title,
+			mc.content_type,
+			mc.hook_type,
+			mc.script_dsl,
+			mc.status::text,
+			mc.drive_folder_id,
+			vr.score,
+			vr.passed,
+			mc.created_at,
+			mc.updated_at
+		FROM master_contents mc
+		LEFT JOIN series s ON s.id = mc.series_id
+		LEFT JOIN LATERAL (
+			SELECT score, passed
+			FROM validation_runs
+			WHERE master_content_id = mc.id
+			ORDER BY created_at DESC
+			LIMIT 1
+		) vr ON TRUE
+		WHERE mc.id = $1::uuid
+	`
+
+	item, err := scanMasterContent(r.pool.QueryRow(ctx, query, id))
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return MasterContent{}, ErrNotFound
+		}
+		return MasterContent{}, fmt.Errorf("library.GetContent: %w", err)
+	}
+	return item, nil
+}
+
+func (r *Repository) CreateContent(ctx context.Context, input CreateContentInput) (MasterContent, error) {
+	title := strings.TrimSpace(input.Title)
+	if len(title) < 3 || len(title) > 200 {
+		return MasterContent{}, fmt.Errorf("%w: judul konten harus 3–200 karakter", ErrInvalidInput)
+	}
+
+	wsID, err := ResolveWorkspaceID(input.WorkspaceID)
+	if err != nil {
+		return MasterContent{}, fmt.Errorf("%w: workspace_id tidak valid", ErrInvalidInput)
+	}
+
+	contentType, err := ValidateContentType(input.ContentType)
+	if err != nil {
+		return MasterContent{}, fmt.Errorf("%w: content_type harus education, general, atau viral", ErrInvalidInput)
+	}
+
+	var seriesID *string
+	if input.SeriesID != nil && strings.TrimSpace(*input.SeriesID) != "" {
+		trimmed := strings.TrimSpace(*input.SeriesID)
+		if !IsValidUUID(trimmed) {
+			return MasterContent{}, fmt.Errorf("%w: series_id tidak valid", ErrInvalidInput)
+		}
+		seriesID = &trimmed
+	}
+
+	var parentID *string
+	if input.ParentContentID != nil && strings.TrimSpace(*input.ParentContentID) != "" {
+		trimmed := strings.TrimSpace(*input.ParentContentID)
+		if !IsValidUUID(trimmed) {
+			return MasterContent{}, fmt.Errorf("%w: parent_content_id tidak valid", ErrInvalidInput)
+		}
+		parentID = &trimmed
+	}
+
+	var hookType *string
+	if input.HookType != nil && strings.TrimSpace(*input.HookType) != "" {
+		trimmed := strings.TrimSpace(*input.HookType)
+		hookType = &trimmed
+	}
+
+	initialStatus := "idea"
+	if strings.TrimSpace(input.ScriptDSL) != "" {
+		initialStatus = "drafting_dsl"
+	}
+
+	const query = `
+		INSERT INTO master_contents (
+			workspace_id, series_id, parent_content_id, title, content_type, hook_type, script_dsl, status
+		)
+		VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5, $6, $7, $8::content_status)
+		RETURNING id::text
+	`
+	var createdID string
+	err = r.pool.QueryRow(
+		ctx,
+		query,
+		wsID,
+		seriesID,
+		parentID,
+		title,
+		contentType,
+		hookType,
+		input.ScriptDSL,
+		initialStatus,
+	).Scan(&createdID)
+	if err != nil {
+		return MasterContent{}, fmt.Errorf("library.CreateContent: %w", err)
+	}
+
+	return r.GetContent(ctx, createdID)
+}
+
+func (r *Repository) UpdateContent(ctx context.Context, id string, input UpdateContentInput) (MasterContent, error) {
+	current, err := r.GetContent(ctx, id)
+	if err != nil {
+		return MasterContent{}, err
+	}
+
+	title := current.Title
+	if input.Title != nil {
+		trimmed := strings.TrimSpace(*input.Title)
+		if len(trimmed) < 3 || len(trimmed) > 200 {
+			return MasterContent{}, fmt.Errorf("%w: judul konten harus 3–200 karakter", ErrInvalidInput)
+		}
+		title = trimmed
+	}
+
+	contentType := current.ContentType
+	if input.ContentType != nil {
+		validated, err := ValidateContentType(*input.ContentType)
+		if err != nil {
+			return MasterContent{}, fmt.Errorf("%w: content_type tidak valid", ErrInvalidInput)
+		}
+		contentType = validated
+	}
+
+	seriesID := current.SeriesID
+	if input.HasSeriesID {
+		if input.SeriesID == nil || strings.TrimSpace(*input.SeriesID) == "" {
+			seriesID = nil
+		} else {
+			trimmed := strings.TrimSpace(*input.SeriesID)
+			if !IsValidUUID(trimmed) {
+				return MasterContent{}, fmt.Errorf("%w: series_id tidak valid", ErrInvalidInput)
+			}
+			seriesID = &trimmed
+		}
+	}
+
+	hookType := current.HookType
+	if input.HookType != nil {
+		trimmed := strings.TrimSpace(*input.HookType)
+		if trimmed == "" {
+			hookType = nil
+		} else {
+			hookType = &trimmed
+		}
+	}
+
+	scriptDSL := current.ScriptDSL
+	if input.ScriptDSL != nil {
+		scriptDSL = *input.ScriptDSL
+	}
+
+	status := current.Status
+	if input.Status != nil {
+		validated, err := ValidateStatus(*input.Status)
+		if err != nil {
+			return MasterContent{}, fmt.Errorf("%w: status konten tidak valid", ErrInvalidInput)
+		}
+		status = validated
+	} else if input.ScriptDSL != nil && status == "validation_passed" {
+		status = "drafting_dsl"
+	}
+
+	const query = `
+		UPDATE master_contents
+		SET series_id = $2::uuid,
+		    title = $3,
+		    content_type = $4,
+		    hook_type = $5,
+		    script_dsl = $6,
+		    status = $7::content_status,
+		    updated_at = NOW()
+		WHERE id = $1::uuid
+	`
+	_, err = r.pool.Exec(ctx, query, id, seriesID, title, contentType, hookType, scriptDSL, status)
+	if err != nil {
+		return MasterContent{}, fmt.Errorf("library.UpdateContent: %w", err)
+	}
+	return r.GetContent(ctx, id)
+}
+
+func (r *Repository) SaveValidationRun(
+	ctx context.Context,
+	contentID string,
+	rulesetVersion string,
+	score int,
+	passed bool,
+	hardFailureCount int,
+	guidelineCount int,
+	evaluatedRuleCount int,
+	parseDiagnostics []ParseDiagnostic,
+	issues []ValidationIssue,
+) (ValidationRunResult, error) {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return ValidationRunResult{}, fmt.Errorf("library.SaveValidationRun.Begin: %w", err)
+	}
+	defer func() {
+		_ = tx.Rollback(ctx)
+	}()
+
+	const insertRun = `
+		INSERT INTO validation_runs (master_content_id, validator_type, ruleset_version, score, passed)
+		VALUES ($1::uuid, 'dsl', $2, $3, $4)
+		RETURNING id::text, created_at
+	`
+	result := ValidationRunResult{
+		MasterContentID:    contentID,
+		ValidatorType:      "dsl",
+		RulesetVersion:     rulesetVersion,
+		Score:              score,
+		Passed:             passed,
+		HardFailureCount:   hardFailureCount,
+		GuidelineCount:     guidelineCount,
+		EvaluatedRuleCount: evaluatedRuleCount,
+		ParseDiagnostics:   parseDiagnostics,
+		Issues:             issues,
+	}
+	if result.Issues == nil {
+		result.Issues = []ValidationIssue{}
+	}
+
+	if err := tx.QueryRow(ctx, insertRun, contentID, rulesetVersion, score, passed).
+		Scan(&result.ID, &result.CreatedAt); err != nil {
+		return ValidationRunResult{}, fmt.Errorf("library.SaveValidationRun.InsertRun: %w", err)
+	}
+
+	const insertIssue = `
+		INSERT INTO validation_issues (
+			validation_run_id, rule_id, rule_name, severity, verification_status,
+			line_start, line_end, message, measured_detail, citation, reference_path
+		)
+		VALUES ($1::uuid, $2, $3, $4::validation_severity, $5, $6, $7, $8, $9, $10, $11)
+	`
+	for _, issue := range result.Issues {
+		if _, err := tx.Exec(
+			ctx,
+			insertIssue,
+			result.ID,
+			issue.RuleID,
+			issue.RuleName,
+			issue.Severity,
+			issue.VerificationStatus,
+			issue.LineStart,
+			issue.LineEnd,
+			issue.Message,
+			issue.MeasuredDetail,
+			issue.Citation,
+			issue.ReferencePath,
+		); err != nil {
+			return ValidationRunResult{}, fmt.Errorf("library.SaveValidationRun.InsertIssue: %w", err)
+		}
+	}
+
+	nextStatus := "drafting_dsl"
+	if passed {
+		nextStatus = "validation_passed"
+	}
+	const updateStatus = `
+		UPDATE master_contents
+		SET status = $2::content_status, updated_at = NOW()
+		WHERE id = $1::uuid
+	`
+	if _, err := tx.Exec(ctx, updateStatus, contentID, nextStatus); err != nil {
+		return ValidationRunResult{}, fmt.Errorf("library.SaveValidationRun.UpdateStatus: %w", err)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return ValidationRunResult{}, fmt.Errorf("library.SaveValidationRun.Commit: %w", err)
+	}
+
+	return result, nil
+}
+
+func (r *Repository) ListValidationRuns(ctx context.Context, contentID string) ([]ValidationRunResult, error) {
+	if !IsValidUUID(contentID) {
+		return nil, fmt.Errorf("%w: id konten tidak valid", ErrInvalidInput)
+	}
+
+	const runQuery = `
+		SELECT id::text, master_content_id::text, validator_type, ruleset_version, score, passed, created_at
+		FROM validation_runs
+		WHERE master_content_id = $1::uuid
+		ORDER BY created_at DESC
+		LIMIT 20
+	`
+	rows, err := r.pool.Query(ctx, runQuery, contentID)
+	if err != nil {
+		return nil, fmt.Errorf("library.ListValidationRuns: %w", err)
+	}
+	defer rows.Close()
+
+	runs := make([]ValidationRunResult, 0)
+	runIndex := make(map[string]int)
+	runIDs := make([]string, 0)
+
+	for rows.Next() {
+		var run ValidationRunResult
+		if err := rows.Scan(
+			&run.ID,
+			&run.MasterContentID,
+			&run.ValidatorType,
+			&run.RulesetVersion,
+			&run.Score,
+			&run.Passed,
+			&run.CreatedAt,
+		); err != nil {
+			return nil, fmt.Errorf("library.ListValidationRuns.Scan: %w", err)
+		}
+		run.Issues = []ValidationIssue{}
+		runIndex[run.ID] = len(runs)
+		runIDs = append(runIDs, run.ID)
+		runs = append(runs, run)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("library.ListValidationRuns.Rows: %w", err)
+	}
+	if len(runIDs) == 0 {
+		return runs, nil
+	}
+
+	const issuesQuery = `
+		SELECT
+			validation_run_id::text,
+			rule_id,
+			COALESCE(rule_name, ''),
+			severity::text,
+			COALESCE(verification_status, 'Verified'),
+			line_start,
+			line_end,
+			message,
+			measured_detail,
+			citation,
+			reference_path
+		FROM validation_issues
+		WHERE validation_run_id = ANY($1::uuid[])
+		ORDER BY id ASC
+	`
+	issueRows, err := r.pool.Query(ctx, issuesQuery, runIDs)
+	if err != nil {
+		return nil, fmt.Errorf("library.ListValidationRuns.Issues: %w", err)
+	}
+	defer issueRows.Close()
+
+	for issueRows.Next() {
+		var runID string
+		var issue ValidationIssue
+		if err := issueRows.Scan(
+			&runID,
+			&issue.RuleID,
+			&issue.RuleName,
+			&issue.Severity,
+			&issue.VerificationStatus,
+			&issue.LineStart,
+			&issue.LineEnd,
+			&issue.Message,
+			&issue.MeasuredDetail,
+			&issue.Citation,
+			&issue.ReferencePath,
+		); err != nil {
+			return nil, fmt.Errorf("library.ListValidationRuns.Issues.Scan: %w", err)
+		}
+		if idx, ok := runIndex[runID]; ok {
+			runs[idx].Issues = append(runs[idx].Issues, issue)
+			if issue.Severity == "HARD_RULE" {
+				runs[idx].HardFailureCount++
+			} else {
+				runs[idx].GuidelineCount++
+			}
+		}
+	}
+
+	return runs, nil
+}
+
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanMasterContent(scanner rowScanner) (MasterContent, error) {
+	var item MasterContent
+	err := scanner.Scan(
+		&item.ID,
+		&item.WorkspaceID,
+		&item.SeriesID,
+		&item.SeriesName,
+		&item.ParentContentID,
+		&item.Title,
+		&item.ContentType,
+		&item.HookType,
+		&item.ScriptDSL,
+		&item.Status,
+		&item.DriveFolderID,
+		&item.LatestValidationScore,
+		&item.LatestValidationPassed,
+		&item.CreatedAt,
+		&item.UpdatedAt,
+	)
+	return item, err
+}

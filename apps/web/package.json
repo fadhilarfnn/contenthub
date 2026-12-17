@@ -1,0 +1,11 @@
+{
+  "name": "@contenthub/web",
+  "private": true,
+  "version": "0.1.0",
+  "description": "ContentHub Web Workspace (OpenAPI generated client & WASM DSL bridge)",
+  "scripts": {
+    "dev": "npm --prefix ../.. run dev",
+    "build": "npm --prefix ../.. run build",
+    "lint": "npm --prefix ../.. run lint"
+  }
+}

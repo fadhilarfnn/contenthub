@@ -1,0 +1,191 @@
+{
+  "schema_version": "1.0.0",
+  "ruleset_id": "platform-ui-safe-zones-9x16",
+  "reference_canvas": {
+    "width_px": 1080,
+    "height_px": 1920,
+    "aspect_ratio": "9:16"
+  },
+  "index_reference": "docs/references/INDEX.md",
+  "platforms": {
+    "tiktok": {
+      "ref_id": "REF-UI-01",
+      "verification_status": "Verified",
+      "margins_px": {
+        "top": 240,
+        "bottom": 660,
+        "left": 120,
+        "right": 300
+      },
+      "margins_pct": {
+        "top": 12.5,
+        "bottom": 34.38,
+        "left": 11.11,
+        "right": 27.78
+      },
+      "safe_box_px": {
+        "x_min": 120,
+        "x_max": 780,
+        "y_min": 240,
+        "y_max": 1260,
+        "width": 660,
+        "height": 1020
+      }
+    },
+    "youtube_shorts": {
+      "ref_id": "REF-UI-02",
+      "verification_status": "Verified",
+      "margins_px": {
+        "top": 288,
+        "bottom": 672,
+        "left": 48,
+        "right": 192
+      },
+      "margins_pct": {
+        "top": 15.0,
+        "bottom": 35.0,
+        "left": 4.44,
+        "right": 17.78
+      },
+      "safe_box_px": {
+        "x_min": 48,
+        "x_max": 888,
+        "y_min": 288,
+        "y_max": 1248,
+        "width": 840,
+        "height": 960
+      }
+    },
+    "instagram_reels": {
+      "ref_id": "REF-UI-03",
+      "verification_status": "[UNVERIFIED]",
+      "disclaimer_bottom_margin_px_verified": 768,
+      "disclaimer_bottom_margin_pct_verified": 40.0,
+      "margins_px": {
+        "top": 269,
+        "bottom": 672,
+        "left": 65,
+        "right": 65
+      },
+      "margins_pct": {
+        "top": 14.0,
+        "bottom": 35.0,
+        "left": 6.0,
+        "right": 6.0
+      },
+      "safe_box_px": {
+        "x_min": 65,
+        "x_max": 1015,
+        "y_min": 269,
+        "y_max": 1248,
+        "width": 950,
+        "height": 979
+      }
+    }
+  },
+  "rules": [
+    {
+      "id": "RULE-SAFE-TT-001",
+      "platform": "tiktok",
+      "ref_id": "REF-UI-01",
+      "verification_status": "Verified",
+      "name": "TikTok Vertical Top & Bottom Caption Safe Zone",
+      "severity": "HARD_RULE",
+      "weight": 50,
+      "check": {
+        "type": "bounding_box_vertical",
+        "y_min_px": 240,
+        "y_max_px": 1260
+      },
+      "message": "Elemen teks/visual penting melanggar batas vertikal TikTok (wajib berada pada Y: 240px..1260px di kanvas 1080x1920 agar tidak tertutup tab atas atau caption bawah).",
+      "citation": "TikTok For Business Help Center (2026). TikTok Auction In-Feed Ads — Standard Version LTR Safe Zone Overlay (2880x5120 -> 1080x1920).",
+      "reference_path": "docs/references/platform-specs/tiktok-safe-zone.md"
+    },
+    {
+      "id": "RULE-SAFE-TT-002",
+      "platform": "tiktok",
+      "ref_id": "REF-UI-01",
+      "verification_status": "Verified",
+      "name": "TikTok Horizontal & Right-Rail Action Safe Zone",
+      "severity": "HARD_RULE",
+      "weight": 50,
+      "check": {
+        "type": "bounding_box_horizontal",
+        "x_min_px": 120,
+        "x_max_px": 780
+      },
+      "message": "Elemen teks/visual penting melanggar batas horizontal TikTok (wajib berada pada X: 120px..780px di kanvas 1080x1920 agar tidak tertutup kolom tombol interaksi kanan).",
+      "citation": "TikTok For Business Help Center (2026). TikTok Auction In-Feed Ads — Standard Version LTR Safe Zone Overlay.",
+      "reference_path": "docs/references/platform-specs/tiktok-safe-zone.md"
+    },
+    {
+      "id": "RULE-SAFE-YT-001",
+      "platform": "youtube_shorts",
+      "ref_id": "REF-UI-02",
+      "verification_status": "Verified",
+      "name": "YouTube Shorts Vertical Safe Zone (Top 288px / Bottom 672px)",
+      "severity": "HARD_RULE",
+      "weight": 50,
+      "check": {
+        "type": "bounding_box_vertical",
+        "y_min_px": 288,
+        "y_max_px": 1248
+      },
+      "message": "Elemen teks/visual penting melanggar batas vertikal YouTube Shorts (wajib berada pada Y: 288px..1248px di kanvas 1080x1920).",
+      "citation": "Google Ads Help (2026). About video ad specs — Universal safe zones for vertical video ads on YouTube (youtubesafezoneoverlay_vertical_final.png).",
+      "reference_path": "docs/references/platform-specs/youtube-shorts-safe-zone.md"
+    },
+    {
+      "id": "RULE-SAFE-YT-002",
+      "platform": "youtube_shorts",
+      "ref_id": "REF-UI-02",
+      "verification_status": "Verified",
+      "name": "YouTube Shorts Horizontal Safe Zone (Left 48px / Right 192px)",
+      "severity": "HARD_RULE",
+      "weight": 50,
+      "check": {
+        "type": "bounding_box_horizontal",
+        "x_min_px": 48,
+        "x_max_px": 888
+      },
+      "message": "Elemen teks/visual penting melanggar batas horizontal YouTube Shorts (wajib berada pada X: 48px..888px di kanvas 1080x1920).",
+      "citation": "Google Ads Help (2026). About video ad specs — Universal safe zones for vertical video ads on YouTube.",
+      "reference_path": "docs/references/platform-specs/youtube-shorts-safe-zone.md"
+    },
+    {
+      "id": "RULE-SAFE-IG-001",
+      "platform": "instagram_reels",
+      "ref_id": "REF-UI-03",
+      "verification_status": "Verified",
+      "name": "Instagram Reels Disclaimer Bottom 40% Safe Zone",
+      "severity": "HARD_RULE",
+      "weight": 50,
+      "check": {
+        "type": "disclaimer_bottom_clearance",
+        "y_max_when_disclaimer_px": 1152
+      },
+      "message": "Konten Reels dengan disclaimer wajib mengosongkan 40% area bawah (768px bawah; batas aman Y <= 1152px pada kanvas 1080x1920).",
+      "citation": "Meta Business Help Centre (2026). About text overlays and the Safe Zone for ads on Facebook and Instagram (help/980593475366490).",
+      "reference_path": "docs/references/platform-specs/instagram-reels-safe-zone.md"
+    },
+    {
+      "id": "RULE-SAFE-IG-002",
+      "platform": "instagram_reels",
+      "ref_id": "REF-UI-03",
+      "verification_status": "[UNVERIFIED]",
+      "name": "Instagram Reels Standard Guardrail Envelope (14% Top / 35% Bottom / 6% Sides) [UNVERIFIED]",
+      "severity": "GUIDELINE",
+      "weight": 50,
+      "check": {
+        "type": "bounding_box_envelope",
+        "x_min_px": 65,
+        "x_max_px": 1015,
+        "y_min_px": 269,
+        "y_max_px": 1248
+      },
+      "message": "[UNVERIFIED Guardrail] Elemen keluar dari estimasi kotak aman Reels (X: 65..1015px, Y: 269..1248px). Verifikasi akhir dengan toggle Safe Zone kuning di Meta Ads Manager.",
+      "citation": "[UNVERIFIED Pixel Ratios] Meta Business Help Centre (help/980593475366490 & help/2222978001316177) — Interactive Ads Manager Safe Zone Guardrail.",
+      "reference_path": "docs/references/platform-specs/instagram-reels-safe-zone.md"
+    }
+  ]
+}
