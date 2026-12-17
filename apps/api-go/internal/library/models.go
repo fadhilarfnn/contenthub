@@ -2,24 +2,25 @@
 // File      : models.go
 // Proyek    : ContentHub (apps/api-go/internal/library)
 // Deskripsi : Model domain & validasi input murni untuk Series, MasterContent, dan Audit DSL
-// Dibuat    : scaffoldev v0.2.0, 2026-12-16
 // ============================================================
 
 package library
 
 import (
+	"context"
 	"errors"
 	"regexp"
 	"strings"
 	"time"
 )
 
-// DefaultWorkspaceID adalah UUID deterministik workspace lokal tunggal saat mode tanpa login.
+// DefaultWorkspaceID adalah UUID deterministik workspace lokal tunggal default ContentHub.
 const DefaultWorkspaceID = "00000000-0000-0000-0000-000000000001"
 
 var (
-	ErrNotFound      = errors.New("resource not found")
+	ErrNotFound      = errors.New("Naskah konten tidak ditemukan")
 	ErrInvalidInput  = errors.New("invalid input")
+	ErrConflict      = errors.New("Naskah ini sudah diubah orang lain")
 	uuidPattern      = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 	allowedTypes     = map[string]bool{"education": true, "general": true, "viral": true}
 	allowedPlatforms = map[string]bool{"tiktok": true, "youtube_shorts": true, "instagram_reels": true}
@@ -35,6 +36,18 @@ var (
 		"failed":            true,
 	}
 )
+
+type Store interface {
+	Ping(ctx context.Context) error
+	ListSeries(ctx context.Context, workspaceID string) ([]Series, error)
+	CreateSeries(ctx context.Context, input CreateSeriesInput) (Series, error)
+	ListContents(ctx context.Context, workspaceID string, seriesID string, status string) ([]MasterContent, error)
+	GetContent(ctx context.Context, id string) (MasterContent, error)
+	CreateContent(ctx context.Context, input CreateContentInput) (MasterContent, error)
+	UpdateContent(ctx context.Context, id string, input UpdateContentInput) (MasterContent, error)
+	SaveValidationRun(ctx context.Context, contentID string, input SaveValidationInput, expectedVersion int) (ValidationRunResult, error)
+	ListValidationRuns(ctx context.Context, contentID string) ([]ValidationRunResult, error)
+}
 
 type Series struct {
 	ID            string    `json:"id"`
@@ -62,9 +75,10 @@ type MasterContent struct {
 	HookType               *string   `json:"hook_type"`
 	ScriptDSL              string    `json:"script_dsl"`
 	Status                 string    `json:"status"`
+	Version                int       `json:"version"`
 	DriveFolderID          *string   `json:"drive_folder_id"`
-	LatestValidationScore  *int      `json:"latest_validation_score,omitempty"`
-	LatestValidationPassed *bool     `json:"latest_validation_passed,omitempty"`
+	LatestValidationScore  *int      `json:"latest_validation_score"`
+	LatestValidationPassed *bool     `json:"latest_validation_passed"`
 	CreatedAt              time.Time `json:"created_at"`
 	UpdatedAt              time.Time `json:"updated_at"`
 }
@@ -80,13 +94,31 @@ type CreateContentInput struct {
 }
 
 type UpdateContentInput struct {
-	SeriesID    *string `json:"series_id"`
+	Version     int     `json:"version"`
 	HasSeriesID bool    `json:"-"`
+	SeriesID    *string `json:"series_id"`
 	Title       *string `json:"title"`
 	ContentType *string `json:"content_type"`
+	HasHookType bool    `json:"-"`
 	HookType    *string `json:"hook_type"`
 	ScriptDSL   *string `json:"script_dsl"`
 	Status      *string `json:"status"`
+}
+
+type ValidateContentInput struct {
+	DefaultPlatform string `json:"default_platform"`
+	Version         *int   `json:"version,omitempty"`
+}
+
+type SaveValidationInput struct {
+	RulesetVersion     string
+	Score              int
+	Passed             bool
+	HardFailureCount   int
+	GuidelineCount     int
+	EvaluatedRuleCount int
+	ParseDiagnostics   []ParseDiagnostic
+	Issues             []ValidationIssue
 }
 
 type ParseDiagnostic struct {
@@ -133,7 +165,7 @@ func ResolveWorkspaceID(raw string) (string, error) {
 		return DefaultWorkspaceID, nil
 	}
 	if !IsValidUUID(trimmed) {
-		return "", ErrInvalidInput
+		return "", fmtInvalidInput("workspace_id harus berformat UUID yang valid")
 	}
 	return trimmed, nil
 }
@@ -144,7 +176,7 @@ func ValidateContentType(raw string) (string, error) {
 		return "education", nil
 	}
 	if !allowedTypes[normalized] {
-		return "", ErrInvalidInput
+		return "", fmtInvalidInput("content_type harus education, general, atau viral")
 	}
 	return normalized, nil
 }
@@ -152,7 +184,7 @@ func ValidateContentType(raw string) (string, error) {
 func ValidateStatus(raw string) (string, error) {
 	normalized := strings.ToLower(strings.TrimSpace(raw))
 	if !allowedStatuses[normalized] {
-		return "", ErrInvalidInput
+		return "", fmtInvalidInput("status konten tidak valid")
 	}
 	return normalized, nil
 }
@@ -163,7 +195,18 @@ func ValidatePlatform(raw string) (string, error) {
 		return "tiktok", nil
 	}
 	if !allowedPlatforms[normalized] {
-		return "", ErrInvalidInput
+		return "", fmtInvalidInput("default_platform harus tiktok, youtube_shorts, atau instagram_reels")
 	}
 	return normalized, nil
+}
+
+func ValidateVersionNumber(version int) error {
+	if version < 1 || version > 2_147_483_647 {
+		return fmtInvalidInput("version wajib berupa bilangan bulat >= 1")
+	}
+	return nil
+}
+
+func fmtInvalidInput(msg string) error {
+	return errors.Join(ErrInvalidInput, errors.New(msg))
 }

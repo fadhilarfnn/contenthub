@@ -1,8 +1,8 @@
 // ============================================================
 // File      : repository.go
 // Proyek    : ContentHub (apps/api-go/internal/library)
-// Deskripsi : Repository PostgreSQL berbasis pgxpool dengan query terparameterisasi 100%
-// Dibuat    : scaffoldev v0.2.0, 2026-12-16
+// Deskripsi : Repository PostgreSQL terparameterisasi 100% sesuai kontrak OpenAPI v1.2.0
+//             dengan optimistic locking berbasis version & current_validation_run_id
 // ============================================================
 
 package library
@@ -13,43 +13,125 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/contenthub/monorepo/apps/api-go/internal/db"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-type Repository struct {
+type SQLRow interface {
+	Scan(dest ...any) error
+}
+
+type SQLRows interface {
+	Next() bool
+	Scan(dest ...any) error
+	Err() error
+	Close()
+}
+
+type SQLTx interface {
+	QueryRow(ctx context.Context, sql string, args ...any) SQLRow
+	Exec(ctx context.Context, sql string, args ...any) error
+	Commit(ctx context.Context) error
+	Rollback(ctx context.Context) error
+}
+
+type SQLPool interface {
+	Query(ctx context.Context, sql string, args ...any) (SQLRows, error)
+	QueryRow(ctx context.Context, sql string, args ...any) SQLRow
+	Begin(ctx context.Context) (SQLTx, error)
+}
+
+type PoolProvider interface {
+	Ping(ctx context.Context) error
+	GetReadyPool(ctx context.Context) (SQLPool, error)
+}
+
+type dbManagerProvider struct {
+	manager *db.Manager
+}
+
+func (p *dbManagerProvider) Ping(ctx context.Context) error {
+	return p.manager.Ping(ctx)
+}
+
+func (p *dbManagerProvider) GetReadyPool(ctx context.Context) (SQLPool, error) {
+	pool, err := p.manager.GetReadyPool(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &pgxPoolAdapter{pool: pool}, nil
+}
+
+type pgxPoolAdapter struct {
 	pool *pgxpool.Pool
 }
 
-func NewRepository(pool *pgxpool.Pool) *Repository {
-	return &Repository{pool: pool}
+func (a *pgxPoolAdapter) Query(ctx context.Context, sql string, args ...any) (SQLRows, error) {
+	return a.pool.Query(ctx, sql, args...)
+}
+
+func (a *pgxPoolAdapter) QueryRow(ctx context.Context, sql string, args ...any) SQLRow {
+	return a.pool.QueryRow(ctx, sql, args...)
+}
+
+func (a *pgxPoolAdapter) Begin(ctx context.Context) (SQLTx, error) {
+	tx, err := a.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &pgxTxAdapter{tx: tx}, nil
+}
+
+type pgxTxAdapter struct {
+	tx pgx.Tx
+}
+
+func (a *pgxTxAdapter) QueryRow(ctx context.Context, sql string, args ...any) SQLRow {
+	return a.tx.QueryRow(ctx, sql, args...)
+}
+
+func (a *pgxTxAdapter) Exec(ctx context.Context, sql string, args ...any) error {
+	_, err := a.tx.Exec(ctx, sql, args...)
+	return err
+}
+
+func (a *pgxTxAdapter) Commit(ctx context.Context) error {
+	return a.tx.Commit(ctx)
+}
+
+func (a *pgxTxAdapter) Rollback(ctx context.Context) error {
+	return a.tx.Rollback(ctx)
+}
+
+type Repository struct {
+	provider PoolProvider
+}
+
+func NewRepository(manager *db.Manager) *Repository {
+	return &Repository{provider: &dbManagerProvider{manager: manager}}
+}
+
+func NewRepositoryWithProvider(provider PoolProvider) *Repository {
+	return &Repository{provider: provider}
 }
 
 func (r *Repository) Ping(ctx context.Context) error {
-	return r.pool.Ping(ctx)
-}
-
-func (r *Repository) EnsureDefaultWorkspace(ctx context.Context) error {
-	const query = `
-		INSERT INTO workspaces (id, name)
-		VALUES ($1, $2)
-		ON CONFLICT (id) DO NOTHING
-	`
-	_, err := r.pool.Exec(ctx, query, DefaultWorkspaceID, "ContentHub Default Workspace")
-	if err != nil {
-		return fmt.Errorf("library.EnsureDefaultWorkspace: %w", err)
-	}
-	return nil
+	return r.provider.Ping(ctx)
 }
 
 func (r *Repository) ListSeries(ctx context.Context, workspaceID string) ([]Series, error) {
+	pool, err := r.provider.GetReadyPool(ctx)
+	if err != nil {
+		return nil, err
+	}
 	const query = `
-		SELECT id::text, workspace_id::text, name, COALESCE(description, ''), drive_folder_id, created_at
+		SELECT id::text, workspace_id::text, name, COALESCE(description, '') AS description, drive_folder_id, created_at
 		FROM series
-		WHERE workspace_id = $1
+		WHERE workspace_id = $1::uuid
 		ORDER BY created_at DESC
 	`
-	rows, err := r.pool.Query(ctx, query, workspaceID)
+	rows, err := pool.Query(ctx, query, workspaceID)
 	if err != nil {
 		return nil, fmt.Errorf("library.ListSeries: %w", err)
 	}
@@ -79,13 +161,18 @@ func (r *Repository) CreateSeries(ctx context.Context, input CreateSeriesInput) 
 		return Series{}, fmt.Errorf("%w: workspace_id tidak valid", ErrInvalidInput)
 	}
 
+	pool, err := r.provider.GetReadyPool(ctx)
+	if err != nil {
+		return Series{}, err
+	}
+
 	const query = `
 		INSERT INTO series (workspace_id, name, description)
-		VALUES ($1, $2, NULLIF($3, ''))
-		RETURNING id::text, workspace_id::text, name, COALESCE(description, ''), drive_folder_id, created_at
+		VALUES ($1::uuid, $2, NULLIF($3, ''))
+		RETURNING id::text, workspace_id::text, name, COALESCE(description, '') AS description, drive_folder_id, created_at
 	`
 	var created Series
-	err = r.pool.QueryRow(ctx, query, wsID, name, strings.TrimSpace(input.Description)).
+	err = pool.QueryRow(ctx, query, wsID, name, strings.TrimSpace(input.Description)).
 		Scan(&created.ID, &created.WorkspaceID, &created.Name, &created.Description, &created.DriveFolderID, &created.CreatedAt)
 	if err != nil {
 		return Series{}, fmt.Errorf("library.CreateSeries: %w", err)
@@ -99,38 +186,6 @@ func (r *Repository) ListContents(
 	seriesID string,
 	status string,
 ) ([]MasterContent, error) {
-	const query = `
-		SELECT
-			mc.id::text,
-			mc.workspace_id::text,
-			mc.series_id::text,
-			s.name,
-			mc.parent_content_id::text,
-			mc.title,
-			mc.content_type,
-			mc.hook_type,
-			mc.script_dsl,
-			mc.status::text,
-			mc.drive_folder_id,
-			vr.score,
-			vr.passed,
-			mc.created_at,
-			mc.updated_at
-		FROM master_contents mc
-		LEFT JOIN series s ON s.id = mc.series_id
-		LEFT JOIN LATERAL (
-			SELECT score, passed
-			FROM validation_runs
-			WHERE master_content_id = mc.id
-			ORDER BY created_at DESC
-			LIMIT 1
-		) vr ON TRUE
-		WHERE mc.workspace_id = $1
-		  AND ($2::uuid IS NULL OR mc.series_id = $2::uuid)
-		  AND ($3::text IS NULL OR mc.status::text = $3::text)
-		ORDER BY mc.updated_at DESC
-	`
-
 	var seriesArg *string
 	if strings.TrimSpace(seriesID) != "" {
 		if !IsValidUUID(seriesID) {
@@ -149,7 +204,39 @@ func (r *Repository) ListContents(
 		statusArg = &validStatus
 	}
 
-	rows, err := r.pool.Query(ctx, query, workspaceID, seriesArg, statusArg)
+	pool, err := r.provider.GetReadyPool(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	const query = `
+		SELECT
+			mc.id::text,
+			mc.workspace_id::text,
+			mc.series_id::text,
+			s.name AS series_name,
+			mc.parent_content_id::text,
+			mc.title,
+			mc.content_type,
+			mc.hook_type,
+			mc.script_dsl,
+			mc.status::text AS status,
+			mc.version,
+			mc.drive_folder_id,
+			vr.score AS latest_validation_score,
+			vr.passed AS latest_validation_passed,
+			mc.created_at,
+			mc.updated_at
+		FROM master_contents mc
+		LEFT JOIN series s ON s.id = mc.series_id
+		LEFT JOIN validation_runs vr ON vr.id = mc.current_validation_run_id
+		WHERE mc.workspace_id = $1::uuid
+		  AND ($2::uuid IS NULL OR mc.series_id = $2::uuid)
+		  AND ($3::text IS NULL OR mc.status::text = $3::text)
+		ORDER BY mc.updated_at DESC
+	`
+
+	rows, err := pool.Query(ctx, query, workspaceID, seriesArg, statusArg)
 	if err != nil {
 		return nil, fmt.Errorf("library.ListContents: %w", err)
 	}
@@ -174,36 +261,36 @@ func (r *Repository) GetContent(ctx context.Context, id string) (MasterContent, 
 		return MasterContent{}, fmt.Errorf("%w: id konten tidak valid", ErrInvalidInput)
 	}
 
+	pool, err := r.provider.GetReadyPool(ctx)
+	if err != nil {
+		return MasterContent{}, err
+	}
+
 	const query = `
 		SELECT
 			mc.id::text,
 			mc.workspace_id::text,
 			mc.series_id::text,
-			s.name,
+			s.name AS series_name,
 			mc.parent_content_id::text,
 			mc.title,
 			mc.content_type,
 			mc.hook_type,
 			mc.script_dsl,
-			mc.status::text,
+			mc.status::text AS status,
+			mc.version,
 			mc.drive_folder_id,
-			vr.score,
-			vr.passed,
+			vr.score AS latest_validation_score,
+			vr.passed AS latest_validation_passed,
 			mc.created_at,
 			mc.updated_at
 		FROM master_contents mc
 		LEFT JOIN series s ON s.id = mc.series_id
-		LEFT JOIN LATERAL (
-			SELECT score, passed
-			FROM validation_runs
-			WHERE master_content_id = mc.id
-			ORDER BY created_at DESC
-			LIMIT 1
-		) vr ON TRUE
+		LEFT JOIN validation_runs vr ON vr.id = mc.current_validation_run_id
 		WHERE mc.id = $1::uuid
 	`
 
-	item, err := scanMasterContent(r.pool.QueryRow(ctx, query, id))
+	item, err := scanMasterContent(pool.QueryRow(ctx, query, strings.TrimSpace(id)))
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return MasterContent{}, ErrNotFound
@@ -258,6 +345,11 @@ func (r *Repository) CreateContent(ctx context.Context, input CreateContentInput
 		initialStatus = "drafting_dsl"
 	}
 
+	pool, err := r.provider.GetReadyPool(ctx)
+	if err != nil {
+		return MasterContent{}, err
+	}
+
 	const query = `
 		INSERT INTO master_contents (
 			workspace_id, series_id, parent_content_id, title, content_type, hook_type, script_dsl, status
@@ -266,7 +358,7 @@ func (r *Repository) CreateContent(ctx context.Context, input CreateContentInput
 		RETURNING id::text
 	`
 	var createdID string
-	err = r.pool.QueryRow(
+	err = pool.QueryRow(
 		ctx,
 		query,
 		wsID,
@@ -286,6 +378,10 @@ func (r *Repository) CreateContent(ctx context.Context, input CreateContentInput
 }
 
 func (r *Repository) UpdateContent(ctx context.Context, id string, input UpdateContentInput) (MasterContent, error) {
+	if err := ValidateVersionNumber(input.Version); err != nil {
+		return MasterContent{}, err
+	}
+
 	current, err := r.GetContent(ctx, id)
 	if err != nil {
 		return MasterContent{}, err
@@ -323,11 +419,11 @@ func (r *Repository) UpdateContent(ctx context.Context, id string, input UpdateC
 	}
 
 	hookType := current.HookType
-	if input.HookType != nil {
-		trimmed := strings.TrimSpace(*input.HookType)
-		if trimmed == "" {
+	if input.HasHookType {
+		if input.HookType == nil || strings.TrimSpace(*input.HookType) == "" {
 			hookType = nil
 		} else {
+			trimmed := strings.TrimSpace(*input.HookType)
 			hookType = &trimmed
 		}
 	}
@@ -337,6 +433,8 @@ func (r *Repository) UpdateContent(ctx context.Context, id string, input UpdateC
 		scriptDSL = *input.ScriptDSL
 	}
 
+	validationInputsChanged := scriptDSL != current.ScriptDSL || contentType != current.ContentType
+
 	status := current.Status
 	if input.Status != nil {
 		validated, err := ValidateStatus(*input.Status)
@@ -344,8 +442,13 @@ func (r *Repository) UpdateContent(ctx context.Context, id string, input UpdateC
 			return MasterContent{}, fmt.Errorf("%w: status konten tidak valid", ErrInvalidInput)
 		}
 		status = validated
-	} else if input.ScriptDSL != nil && status == "validation_passed" {
+	} else if validationInputsChanged && status == "validation_passed" {
 		status = "drafting_dsl"
+	}
+
+	pool, err := r.provider.GetReadyPool(ctx)
+	if err != nil {
+		return MasterContent{}, err
 	}
 
 	const query = `
@@ -356,11 +459,31 @@ func (r *Repository) UpdateContent(ctx context.Context, id string, input UpdateC
 		    hook_type = $5,
 		    script_dsl = $6,
 		    status = $7::content_status,
+		    current_validation_run_id = CASE WHEN $8::boolean THEN NULL ELSE current_validation_run_id END,
+		    version = version + 1,
 		    updated_at = NOW()
 		WHERE id = $1::uuid
+		  AND version = $9::integer
+		RETURNING id::text
 	`
-	_, err = r.pool.Exec(ctx, query, id, seriesID, title, contentType, hookType, scriptDSL, status)
+	var updatedID string
+	err = pool.QueryRow(
+		ctx,
+		query,
+		strings.TrimSpace(id),
+		seriesID,
+		title,
+		contentType,
+		hookType,
+		scriptDSL,
+		status,
+		validationInputsChanged,
+		input.Version,
+	).Scan(&updatedID)
 	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return MasterContent{}, ErrConflict
+		}
 		return MasterContent{}, fmt.Errorf("library.UpdateContent: %w", err)
 	}
 	return r.GetContent(ctx, id)
@@ -369,16 +492,15 @@ func (r *Repository) UpdateContent(ctx context.Context, id string, input UpdateC
 func (r *Repository) SaveValidationRun(
 	ctx context.Context,
 	contentID string,
-	rulesetVersion string,
-	score int,
-	passed bool,
-	hardFailureCount int,
-	guidelineCount int,
-	evaluatedRuleCount int,
-	parseDiagnostics []ParseDiagnostic,
-	issues []ValidationIssue,
+	input SaveValidationInput,
+	expectedVersion int,
 ) (ValidationRunResult, error) {
-	tx, err := r.pool.Begin(ctx)
+	pool, err := r.provider.GetReadyPool(ctx)
+	if err != nil {
+		return ValidationRunResult{}, err
+	}
+
+	tx, err := pool.Begin(ctx)
 	if err != nil {
 		return ValidationRunResult{}, fmt.Errorf("library.SaveValidationRun.Begin: %w", err)
 	}
@@ -394,20 +516,20 @@ func (r *Repository) SaveValidationRun(
 	result := ValidationRunResult{
 		MasterContentID:    contentID,
 		ValidatorType:      "dsl",
-		RulesetVersion:     rulesetVersion,
-		Score:              score,
-		Passed:             passed,
-		HardFailureCount:   hardFailureCount,
-		GuidelineCount:     guidelineCount,
-		EvaluatedRuleCount: evaluatedRuleCount,
-		ParseDiagnostics:   parseDiagnostics,
-		Issues:             issues,
+		RulesetVersion:     input.RulesetVersion,
+		Score:              input.Score,
+		Passed:             input.Passed,
+		HardFailureCount:   input.HardFailureCount,
+		GuidelineCount:     input.GuidelineCount,
+		EvaluatedRuleCount: input.EvaluatedRuleCount,
+		ParseDiagnostics:   input.ParseDiagnostics,
+		Issues:             input.Issues,
 	}
 	if result.Issues == nil {
 		result.Issues = []ValidationIssue{}
 	}
 
-	if err := tx.QueryRow(ctx, insertRun, contentID, rulesetVersion, score, passed).
+	if err := tx.QueryRow(ctx, insertRun, contentID, input.RulesetVersion, input.Score, input.Passed).
 		Scan(&result.ID, &result.CreatedAt); err != nil {
 		return ValidationRunResult{}, fmt.Errorf("library.SaveValidationRun.InsertRun: %w", err)
 	}
@@ -420,14 +542,18 @@ func (r *Repository) SaveValidationRun(
 		VALUES ($1::uuid, $2, $3, $4::validation_severity, $5, $6, $7, $8, $9, $10, $11)
 	`
 	for _, issue := range result.Issues {
-		if _, err := tx.Exec(
+		verificationStatus := issue.VerificationStatus
+		if verificationStatus == "" {
+			verificationStatus = "Verified"
+		}
+		if err := tx.Exec(
 			ctx,
 			insertIssue,
 			result.ID,
 			issue.RuleID,
 			issue.RuleName,
 			issue.Severity,
-			issue.VerificationStatus,
+			verificationStatus,
 			issue.LineStart,
 			issue.LineEnd,
 			issue.Message,
@@ -440,15 +566,23 @@ func (r *Repository) SaveValidationRun(
 	}
 
 	nextStatus := "drafting_dsl"
-	if passed {
+	if input.Passed {
 		nextStatus = "validation_passed"
 	}
-	const updateStatus = `
+	const updateMaster = `
 		UPDATE master_contents
-		SET status = $2::content_status, updated_at = NOW()
+		SET status = $2::content_status,
+		    current_validation_run_id = $3::uuid,
+		    updated_at = NOW()
 		WHERE id = $1::uuid
+		  AND version = $4::integer
+		RETURNING id::text
 	`
-	if _, err := tx.Exec(ctx, updateStatus, contentID, nextStatus); err != nil {
+	var updatedID string
+	if err := tx.QueryRow(ctx, updateMaster, contentID, nextStatus, result.ID, expectedVersion).Scan(&updatedID); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ValidationRunResult{}, ErrConflict
+		}
 		return ValidationRunResult{}, fmt.Errorf("library.SaveValidationRun.UpdateStatus: %w", err)
 	}
 
@@ -464,6 +598,11 @@ func (r *Repository) ListValidationRuns(ctx context.Context, contentID string) (
 		return nil, fmt.Errorf("%w: id konten tidak valid", ErrInvalidInput)
 	}
 
+	pool, err := r.provider.GetReadyPool(ctx)
+	if err != nil {
+		return nil, err
+	}
+
 	const runQuery = `
 		SELECT id::text, master_content_id::text, validator_type, ruleset_version, score, passed, created_at
 		FROM validation_runs
@@ -471,7 +610,7 @@ func (r *Repository) ListValidationRuns(ctx context.Context, contentID string) (
 		ORDER BY created_at DESC
 		LIMIT 20
 	`
-	rows, err := r.pool.Query(ctx, runQuery, contentID)
+	rows, err := pool.Query(ctx, runQuery, strings.TrimSpace(contentID))
 	if err != nil {
 		return nil, fmt.Errorf("library.ListValidationRuns: %w", err)
 	}
@@ -523,7 +662,7 @@ func (r *Repository) ListValidationRuns(ctx context.Context, contentID string) (
 		WHERE validation_run_id = ANY($1::uuid[])
 		ORDER BY id ASC
 	`
-	issueRows, err := r.pool.Query(ctx, issuesQuery, runIDs)
+	issueRows, err := pool.Query(ctx, issuesQuery, runIDs)
 	if err != nil {
 		return nil, fmt.Errorf("library.ListValidationRuns.Issues: %w", err)
 	}
@@ -556,15 +695,14 @@ func (r *Repository) ListValidationRuns(ctx context.Context, contentID string) (
 			}
 		}
 	}
+	if err := issueRows.Err(); err != nil {
+		return nil, fmt.Errorf("library.ListValidationRuns.Issues.Rows: %w", err)
+	}
 
 	return runs, nil
 }
 
-type rowScanner interface {
-	Scan(dest ...any) error
-}
-
-func scanMasterContent(scanner rowScanner) (MasterContent, error) {
+func scanMasterContent(scanner SQLRow) (MasterContent, error) {
 	var item MasterContent
 	err := scanner.Scan(
 		&item.ID,
@@ -577,6 +715,7 @@ func scanMasterContent(scanner rowScanner) (MasterContent, error) {
 		&item.HookType,
 		&item.ScriptDSL,
 		&item.Status,
+		&item.Version,
 		&item.DriveFolderID,
 		&item.LatestValidationScore,
 		&item.LatestValidationPassed,
