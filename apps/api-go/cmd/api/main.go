@@ -1,8 +1,8 @@
 // ============================================================
 // File      : main.go (cmd/api)
 // Proyek    : ContentHub
-// Deskripsi : Stateless HTTP API Server terhubung ke PostgreSQL & binary packages/dsl-rust
-// Dibuat    : scaffoldev v0.2.0, 2026-12-16
+// Deskripsi : HTTP API Server Go terhubung ke PostgreSQL (DATABASE_URL),
+//             Google Identity Services auth, dan binary packages/dsl-rust
 // ============================================================
 
 package main
@@ -15,58 +15,68 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
+	"github.com/contenthub/monorepo/apps/api-go/internal/auth"
+	"github.com/contenthub/monorepo/apps/api-go/internal/db"
 	"github.com/contenthub/monorepo/apps/api-go/internal/dsl"
 	"github.com/contenthub/monorepo/apps/api-go/internal/httpapi"
 	"github.com/contenthub/monorepo/apps/api-go/internal/library"
-	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/joho/godotenv"
 )
 
+func loadDotEnvIfPresent() {
+	cwd, err := os.Getwd()
+	if err != nil {
+		return
+	}
+	dir := cwd
+	for depth := 0; depth < 6; depth++ {
+		envPath := filepath.Join(dir, ".env")
+		if info, statErr := os.Stat(envPath); statErr == nil && !info.IsDir() {
+			// godotenv.Load tidak menimpa variabel OS yang sudah disetel
+			_ = godotenv.Load(envPath)
+			return
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+		dir = parent
+	}
+}
+
 func main() {
-	port := os.Getenv("API_PORT")
+	loadDotEnvIfPresent()
+
+	port := strings.TrimSpace(os.Getenv("API_PORT"))
 	if port == "" {
 		port = "8080"
 	}
-
-	dsn := os.Getenv("DATABASE_URL")
-	if dsn == "" {
-		dsn = buildFallbackDSN()
-	}
+	host := strings.TrimSpace(os.Getenv("API_HOST"))
+	addr := host + ":" + port
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	poolConfig, err := pgxpool.ParseConfig(dsn)
-	if err != nil {
-		log.Fatalf("invalid DATABASE_URL: %v", err)
-	}
-	poolConfig.MaxConns = 10
-	poolConfig.MinConns = 1
-	poolConfig.MaxConnIdleTime = 5 * time.Minute
+	dbMgr := db.NewManager(db.Options{})
+	defer dbMgr.Close()
 
-	pool, err := pgxpool.NewWithConfig(ctx, poolConfig)
-	if err != nil {
-		log.Fatalf("failed to create pgx pool: %v", err)
-	}
-	defer pool.Close()
-
-	repo := library.NewRepository(pool)
-	initCtx, initCancel := context.WithTimeout(ctx, 5*time.Second)
-	if err := repo.EnsureDefaultWorkspace(initCtx); err != nil {
-		log.Printf("warning: PostgreSQL unavailable during startup (running in degraded mode): %v", err)
-	}
-	initCancel()
+	repo := library.NewRepository(dbMgr)
 
 	dslRunner, err := dsl.NewRunnerFromEnv()
 	if err != nil {
-		log.Fatalf("failed to initialize packages/dsl-rust runner: %v", err)
+		log.Fatalf("[contenthub-api-go] gagal menginisialisasi packages/dsl-rust runner: %v", err)
 	}
 
+	authCtrl := auth.NewController(auth.Options{})
+
 	server := &http.Server{
-		Addr:              ":" + port,
-		Handler:           httpapi.NewRouter(repo, dslRunner),
+		Addr:              addr,
+		Handler:           httpapi.NewRouter(repo, dslRunner, authCtrl),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      20 * time.Second,
@@ -74,10 +84,18 @@ func main() {
 	}
 
 	go func() {
-		log.Printf("contenthub api-go listening on :%s", port)
+		log.Printf("[contenthub-api-go] Express-parity Go API aktif di http://%s", addr)
 		if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			log.Fatalf("server listen failed: %v", fmt.Errorf("api.ListenAndServe: %w", err))
+			log.Fatalf("[contenthub-api-go] server listen failed: %v", fmt.Errorf("api.ListenAndServe: %w", err))
 		}
+	}()
+
+	// Jalankan koneksi + migrasi PostgreSQL secara non-blocking agar web tetap terbuka
+	// walaupun DATABASE_URL belum diatur atau database sedang tidak dapat dijangkau.
+	go func() {
+		warmCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		dbMgr.WarmUp(warmCtx)
 	}()
 
 	<-ctx.Done()
@@ -85,22 +103,6 @@ func main() {
 	defer cancel()
 
 	if err := server.Shutdown(shutdownCtx); err != nil {
-		log.Printf("graceful shutdown error: %v", fmt.Errorf("api.Shutdown: %w", err))
+		log.Printf("[contenthub-api-go] graceful shutdown error: %v", fmt.Errorf("api.Shutdown: %w", err))
 	}
-}
-
-func buildFallbackDSN() string {
-	host := getenvOrDefault("POSTGRES_HOST", "127.0.0.1")
-	port := getenvOrDefault("POSTGRES_PORT", "5432")
-	user := getenvOrDefault("POSTGRES_USER", "contenthub")
-	pass := getenvOrDefault("POSTGRES_PASSWORD", "change-me-db-password")
-	db := getenvOrDefault("POSTGRES_DB", "contenthub_db")
-	return fmt.Sprintf("postgres://%s:%s@%s:%s/%s?sslmode=disable", user, pass, host, port, db)
-}
-
-func getenvOrDefault(key, fallback string) string {
-	if val := os.Getenv(key); val != "" {
-		return val
-	}
-	return fallback
 }

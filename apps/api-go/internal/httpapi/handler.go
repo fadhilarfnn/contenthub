@@ -1,108 +1,276 @@
 // ============================================================
 // File      : handler.go
 // Proyek    : ContentHub (apps/api-go/internal/httpapi)
-// Deskripsi : HTTP router & handler OpenAPI v1.1.0 untuk Series, MasterContent, dan Validasi Rust DSL
-// Dibuat    : scaffoldev v0.2.0, 2026-12-16
+// Deskripsi : HTTP router & handler OpenAPI v1.2.0 dengan autentikasi Google,
+//             CSRF, optimistic locking, dan eksekusi validator packages/dsl-rust
 // ============================================================
 
 package httpapi
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
+	"math"
 	"net/http"
 	"strings"
 
+	"github.com/contenthub/monorepo/apps/api-go/internal/auth"
+	"github.com/contenthub/monorepo/apps/api-go/internal/db"
 	"github.com/contenthub/monorepo/apps/api-go/internal/dsl"
 	"github.com/contenthub/monorepo/apps/api-go/internal/library"
 )
 
 const maxRequestBodyBytes = 1 << 20 // 1 MiB
 
+var errBodyTooLarge = errors.New("request body exceeds 1 MiB limit")
+
 type ScriptValidator interface {
 	ValidateScript(ctx context.Context, scriptDSL string, contentType string, defaultPlatform string) (dsl.Report, error)
 }
 
 type Handler struct {
-	repo      *library.Repository
+	repo      library.Store
 	validator ScriptValidator
+	auth      *auth.Controller
 }
 
-func NewRouter(repo *library.Repository, validator ScriptValidator) http.Handler {
+func NewRouter(repo library.Store, validator ScriptValidator, authCtrl *auth.Controller) http.Handler {
+	if authCtrl == nil {
+		authCtrl = auth.NewController(auth.Options{})
+	}
 	h := &Handler{
 		repo:      repo,
 		validator: validator,
+		auth:      authCtrl,
 	}
 
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", h.handleHealth)
-	mux.HandleFunc("GET /api/v1/series", h.handleListSeries)
-	mux.HandleFunc("POST /api/v1/series", h.handleCreateSeries)
-	mux.HandleFunc("GET /api/v1/contents", h.handleListContents)
-	mux.HandleFunc("POST /api/v1/contents", h.handleCreateContent)
-	mux.HandleFunc("GET /api/v1/contents/{id}", h.handleGetContent)
-	mux.HandleFunc("PATCH /api/v1/contents/{id}", h.handleUpdateContent)
-	mux.HandleFunc("POST /api/v1/contents/{id}/validate", h.handleValidateContent)
-	mux.HandleFunc("GET /api/v1/contents/{id}/validations", h.handleListValidations)
+	rootMux := http.NewServeMux()
+	rootMux.HandleFunc("GET /healthz", h.handleHealth)
 
-	return withLocalCORS(mux)
+	// Endpoint autentikasi Google Identity Services (/api/auth/*)
+	authMux := http.NewServeMux()
+	authMux.HandleFunc("GET /api/auth/config", h.handleAuthConfig)
+	authMux.HandleFunc("GET /api/auth/me", h.handleAuthMe)
+	authMux.HandleFunc("POST /api/auth/google", h.handleAuthGoogle)
+	authMux.HandleFunc("POST /api/auth/logout", h.handleAuthLogout)
+	authMux.HandleFunc("/api/auth/", h.handleAPINotFound)
+	authHandler := withNoStore(authMux)
+	rootMux.Handle("/api/auth/", authHandler)
+	rootMux.Handle("/api/auth", authHandler)
+
+	// Semua endpoint /api/v1/* wajib login (401) dan mutasi dilindungi CSRF (403)
+	v1Mux := http.NewServeMux()
+	v1Mux.HandleFunc("GET /api/v1/series", h.handleListSeries)
+	v1Mux.HandleFunc("POST /api/v1/series", h.handleCreateSeries)
+	v1Mux.HandleFunc("GET /api/v1/contents", h.handleListContents)
+	v1Mux.HandleFunc("POST /api/v1/contents", h.handleCreateContent)
+	v1Mux.HandleFunc("GET /api/v1/contents/{id}", h.handleGetContent)
+	v1Mux.HandleFunc("PATCH /api/v1/contents/{id}", h.handleUpdateContent)
+	v1Mux.HandleFunc("POST /api/v1/contents/{id}/validate", h.handleValidateContent)
+	v1Mux.HandleFunc("GET /api/v1/contents/{id}/validations", h.handleListValidations)
+	v1Mux.HandleFunc("/api/v1/", h.handleAPINotFound)
+	v1Protected := authCtrl.RequireSession(authCtrl.RequireCSRF(v1Mux))
+	rootMux.Handle("/api/v1/", v1Protected)
+	rootMux.Handle("/api/v1", v1Protected)
+
+	// Pastikan path /api/* yang tidak dikenal selalu mengembalikan JSON 404
+	rootMux.HandleFunc("/api/", h.handleAPINotFound)
+	rootMux.HandleFunc("/api", h.handleAPINotFound)
+
+	return rootMux
+}
+
+func withNoStore(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (h *Handler) handleAPINotFound(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusNotFound, map[string]string{
+		"error": "Endpoint API tidak ditemukan",
+	})
 }
 
 func (h *Handler) handleHealth(w http.ResponseWriter, r *http.Request) {
-	dbStatus := "ok"
 	if err := h.repo.Ping(r.Context()); err != nil {
-		log.Printf("healthz database ping failed: %v", err)
-		writeJSON(w, http.StatusServiceUnavailable, map[string]string{
-			"service":  "contenthub-api-go",
-			"status":   "degraded",
-			"database": "unreachable",
-			"code":     "DATABASE_UNAVAILABLE",
-			"error":    "Database PostgreSQL tidak dapat dijangkau. Pastikan layanan PostgreSQL aktif.",
+		msg := "Database PostgreSQL tidak dapat dijangkau melalui DATABASE_URL."
+		var unavail *db.UnavailableError
+		if errors.As(err, &unavail) {
+			msg = unavail.Message
+		}
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+			"service":   "contenthub-api-go",
+			"version":   "1.2.0",
+			"status":    "degraded",
+			"database":  "unreachable",
+			"validator": "rust-cli",
+			"code":      "DATABASE_UNAVAILABLE",
+			"error":     msg,
+			"details":   db.SanitizeDBErrorDetails(err),
 		})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{
-		"service":  "contenthub-api-go",
-		"version":  "1.1.0",
-		"status":   "ok",
-		"database": dbStatus,
+		"service":   "contenthub-api-go",
+		"version":   "1.2.0",
+		"status":    "ok",
+		"database":  "ok",
+		"validator": "rust-cli",
 	})
+}
+
+func (h *Handler) handleAuthConfig(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, h.auth.GetPublicConfig())
+}
+
+func (h *Handler) handleAuthMe(w http.ResponseWriter, r *http.Request) {
+	session := h.auth.GetActiveSession(r)
+	if session == nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"authenticated": false,
+			"user":          nil,
+			"csrf_token":    nil,
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"authenticated": true,
+		"user":          h.auth.ToAuthUser(session),
+		"csrf_token":    session.CSRF,
+	})
+}
+
+func (h *Handler) handleAuthGoogle(w http.ResponseWriter, r *http.Request) {
+	obj, err := readStrictJSONObject(w, r, false)
+	if err != nil {
+		if errors.Is(err, errBodyTooLarge) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{
+				"error": "Ukuran body permintaan melebihi batas 1 MB",
+			})
+			return
+		}
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"code":  "INVALID_INPUT",
+			"error": "Body permintaan login harus berupa JSON.",
+		})
+		return
+	}
+
+	for key := range obj {
+		if key != "credential" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{
+				"code":  "INVALID_INPUT",
+				"error": "Field permintaan login tidak dikenali.",
+			})
+			return
+		}
+	}
+
+	rawCred, ok := obj["credential"]
+	var credential string
+	if !ok || json.Unmarshal(rawCred, &credential) != nil || len(strings.TrimSpace(credential)) < 10 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"code":  "INVALID_INPUT",
+			"error": "ID token Google (credential) wajib diisi.",
+		})
+		return
+	}
+
+	result, err := h.auth.AuthenticateGoogleCredential(r.Context(), r, credential)
+	if err != nil {
+		switch {
+		case errors.Is(err, auth.ErrAuthConfiguration):
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+				"code":  "AUTH_NOT_CONFIGURED",
+				"error": auth.ErrAuthConfiguration.Error(),
+			})
+		case errors.Is(err, auth.ErrEmailNotAllowed):
+			writeJSON(w, http.StatusForbidden, map[string]string{
+				"code":  "EMAIL_NOT_ALLOWED",
+				"error": "Email ini belum terdaftar",
+			})
+		case errors.Is(err, auth.ErrCSRFValidation):
+			writeJSON(w, http.StatusForbidden, map[string]string{
+				"code":  "CSRF_ERROR",
+				"error": "Origin permintaan login tidak diizinkan.",
+			})
+		case errors.Is(err, auth.ErrInvalidGoogleToken):
+			writeJSON(w, http.StatusUnauthorized, map[string]string{
+				"code":  "INVALID_GOOGLE_TOKEN",
+				"error": auth.ErrInvalidGoogleToken.Error(),
+			})
+		default:
+			writeJSON(w, http.StatusInternalServerError, map[string]string{
+				"error": "Gagal memproses autentikasi Google.",
+			})
+		}
+		return
+	}
+
+	w.Header().Set("Set-Cookie", result.SetCookieHeader)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"authenticated": true,
+		"user":          result.User,
+		"csrf_token":    result.CSRFToken,
+	})
+}
+
+func (h *Handler) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
+	if err := h.auth.ValidateLogoutCSRF(r); err != nil {
+		if errors.Is(err, auth.ErrCSRFValidation) {
+			writeJSON(w, http.StatusForbidden, map[string]string{
+				"code":  "CSRF_ERROR",
+				"error": "Permintaan logout ditolak karena validasi CSRF gagal.",
+			})
+			return
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]string{
+			"error": "Gagal memproses logout.",
+		})
+		return
+	}
+	w.Header().Set("Set-Cookie", auth.BuildClearSessionCookieHeader())
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 func (h *Handler) handleListSeries(w http.ResponseWriter, r *http.Request) {
 	wsID, err := library.ResolveWorkspaceID(r.URL.Query().Get("workspace_id"))
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "workspace_id harus berformat UUID yang valid")
+		handleRouteError(w, err, "Gagal mengambil daftar seri dari database")
 		return
 	}
 
 	items, err := h.repo.ListSeries(r.Context(), wsID)
 	if err != nil {
-		log.Printf("list series failed: %v", err)
-		writeDBError(w, err, "Gagal mengambil daftar seri dari database")
+		handleRouteError(w, err, "Gagal mengambil daftar seri dari database")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"data": items})
 }
 
 func (h *Handler) handleCreateSeries(w http.ResponseWriter, r *http.Request) {
-	var payload library.CreateSeriesInput
-	if err := decodeJSONBody(w, r, &payload); err != nil {
-		writeError(w, http.StatusBadRequest, "Format JSON permintaan tidak valid")
+	obj, err := readStrictJSONObject(w, r, false)
+	if err != nil {
+		handleBodyDecodeError(w, err)
 		return
 	}
 
-	created, err := h.repo.CreateSeries(r.Context(), payload)
+	input, err := parseCreateSeriesInput(obj)
 	if err != nil {
-		if errors.Is(err, library.ErrInvalidInput) {
-			writeError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		log.Printf("create series failed: %v", err)
-		writeDBError(w, err, "Gagal menyimpan seri ke database")
+		handleRouteError(w, err, "Gagal menyimpan seri ke database")
+		return
+	}
+
+	created, err := h.repo.CreateSeries(r.Context(), input)
+	if err != nil {
+		handleRouteError(w, err, "Gagal menyimpan seri ke database")
 		return
 	}
 	writeJSON(w, http.StatusCreated, created)
@@ -111,7 +279,7 @@ func (h *Handler) handleCreateSeries(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) handleListContents(w http.ResponseWriter, r *http.Request) {
 	wsID, err := library.ResolveWorkspaceID(r.URL.Query().Get("workspace_id"))
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "workspace_id harus berformat UUID yang valid")
+		handleRouteError(w, err, "Gagal mengambil daftar naskah konten dari database")
 		return
 	}
 
@@ -120,32 +288,28 @@ func (h *Handler) handleListContents(w http.ResponseWriter, r *http.Request) {
 
 	items, err := h.repo.ListContents(r.Context(), wsID, seriesID, status)
 	if err != nil {
-		if errors.Is(err, library.ErrInvalidInput) {
-			writeError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		log.Printf("list contents failed: %v", err)
-		writeDBError(w, err, "Gagal mengambil daftar naskah konten dari database")
+		handleRouteError(w, err, "Gagal mengambil daftar naskah konten dari database")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"data": items})
 }
 
 func (h *Handler) handleCreateContent(w http.ResponseWriter, r *http.Request) {
-	var payload library.CreateContentInput
-	if err := decodeJSONBody(w, r, &payload); err != nil {
-		writeError(w, http.StatusBadRequest, "Format JSON permintaan tidak valid")
+	obj, err := readStrictJSONObject(w, r, false)
+	if err != nil {
+		handleBodyDecodeError(w, err)
 		return
 	}
 
-	created, err := h.repo.CreateContent(r.Context(), payload)
+	input, err := parseCreateContentInput(obj)
 	if err != nil {
-		if errors.Is(err, library.ErrInvalidInput) {
-			writeError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		log.Printf("create content failed: %v", err)
-		writeDBError(w, err, "Gagal menyimpan naskah konten ke database")
+		handleRouteError(w, err, "Gagal menyimpan naskah konten ke database")
+		return
+	}
+
+	created, err := h.repo.CreateContent(r.Context(), input)
+	if err != nil {
+		handleRouteError(w, err, "Gagal menyimpan naskah konten ke database")
 		return
 	}
 	writeJSON(w, http.StatusCreated, created)
@@ -155,15 +319,7 @@ func (h *Handler) handleGetContent(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	item, err := h.repo.GetContent(r.Context(), id)
 	if err != nil {
-		switch {
-		case errors.Is(err, library.ErrInvalidInput):
-			writeError(w, http.StatusBadRequest, err.Error())
-		case errors.Is(err, library.ErrNotFound):
-			writeError(w, http.StatusNotFound, "Naskah konten tidak ditemukan")
-		default:
-			log.Printf("get content failed: %v", err)
-			writeDBError(w, err, "Gagal memuat detail naskah konten")
-		}
+		handleRouteError(w, err, "Gagal memuat detail naskah konten")
 		return
 	}
 	writeJSON(w, http.StatusOK, item)
@@ -171,37 +327,21 @@ func (h *Handler) handleGetContent(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) handleUpdateContent(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
-	rawBytes, err := io.ReadAll(r.Body)
+	obj, err := readStrictJSONObject(w, r, false)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "Gagal membaca body permintaan")
+		handleBodyDecodeError(w, err)
 		return
 	}
 
-	var rawFields map[string]json.RawMessage
-	if err := json.Unmarshal(rawBytes, &rawFields); err != nil {
-		writeError(w, http.StatusBadRequest, "Format JSON permintaan tidak valid")
-		return
-	}
-
-	var payload library.UpdateContentInput
-	if err := json.Unmarshal(rawBytes, &payload); err != nil {
-		writeError(w, http.StatusBadRequest, "Field pembaruan konten tidak valid")
-		return
-	}
-	_, payload.HasSeriesID = rawFields["series_id"]
-
-	updated, err := h.repo.UpdateContent(r.Context(), id, payload)
+	input, err := parseUpdateContentInput(obj)
 	if err != nil {
-		switch {
-		case errors.Is(err, library.ErrInvalidInput):
-			writeError(w, http.StatusBadRequest, err.Error())
-		case errors.Is(err, library.ErrNotFound):
-			writeError(w, http.StatusNotFound, "Naskah konten tidak ditemukan")
-		default:
-			log.Printf("update content failed: %v", err)
-			writeDBError(w, err, "Gagal memperbarui naskah konten")
-		}
+		handleRouteError(w, err, "Gagal memperbarui naskah konten")
+		return
+	}
+
+	updated, err := h.repo.UpdateContent(r.Context(), id, input)
+	if err != nil {
+		handleRouteError(w, err, "Gagal memperbarui naskah konten")
 		return
 	}
 	writeJSON(w, http.StatusOK, updated)
@@ -209,55 +349,46 @@ func (h *Handler) handleUpdateContent(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) handleValidateContent(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	obj, err := readStrictJSONObject(w, r, true)
+	if err != nil {
+		handleBodyDecodeError(w, err)
+		return
+	}
+
+	validateInput, err := parseValidateContentInput(obj)
+	if err != nil {
+		handleRouteError(w, err, "Gagal memvalidasi naskah dengan packages/dsl-rust")
+		return
+	}
+
 	content, err := h.repo.GetContent(r.Context(), id)
 	if err != nil {
-		switch {
-		case errors.Is(err, library.ErrInvalidInput):
-			writeError(w, http.StatusBadRequest, err.Error())
-		case errors.Is(err, library.ErrNotFound):
-			writeError(w, http.StatusNotFound, "Naskah konten tidak ditemukan")
-		default:
-			log.Printf("validate load content failed: %v", err)
-			writeDBError(w, err, "Gagal membaca naskah dari database")
-		}
+		handleRouteError(w, err, "Gagal memvalidasi naskah dengan packages/dsl-rust")
+		return
+	}
+	if validateInput.Version != nil && content.Version != *validateInput.Version {
+		handleRouteError(w, library.ErrConflict, "Gagal memvalidasi naskah dengan packages/dsl-rust")
 		return
 	}
 
-	var opts struct {
-		DefaultPlatform string `json:"default_platform"`
-	}
-	if r.Body != nil {
-		_ = decodeOptionalJSONBody(w, r, &opts)
-	}
-
-	platform, err := library.ValidatePlatform(opts.DefaultPlatform)
+	report, err := h.validator.ValidateScript(r.Context(), content.ScriptDSL, content.ContentType, validateInput.DefaultPlatform)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "default_platform harus tiktok, youtube_shorts, atau instagram_reels")
+		handleRouteError(w, err, "Gagal memvalidasi naskah dengan packages/dsl-rust")
 		return
 	}
 
-	report, err := h.validator.ValidateScript(r.Context(), content.ScriptDSL, content.ContentType, platform)
+	saved, err := h.repo.SaveValidationRun(r.Context(), content.ID, library.SaveValidationInput{
+		RulesetVersion:     report.RulesetVersion,
+		Score:              report.Score,
+		Passed:             report.Passed,
+		HardFailureCount:   report.HardFailureCount,
+		GuidelineCount:     report.GuidelineCount,
+		EvaluatedRuleCount: report.EvaluatedRuleCount,
+		ParseDiagnostics:   report.ParseDiagnostics,
+		Issues:             report.Issues,
+	}, content.Version)
 	if err != nil {
-		log.Printf("rust dsl execution failed: %v", err)
-		writeError(w, http.StatusInternalServerError, "Gagal mengeksekusi validator packages/dsl-rust")
-		return
-	}
-
-	saved, err := h.repo.SaveValidationRun(
-		r.Context(),
-		content.ID,
-		report.RulesetVersion,
-		report.Score,
-		report.Passed,
-		report.HardFailureCount,
-		report.GuidelineCount,
-		report.EvaluatedRuleCount,
-		report.ParseDiagnostics,
-		report.Issues,
-	)
-	if err != nil {
-		log.Printf("save validation run failed: %v", err)
-		writeDBError(w, err, "Gagal menyimpan hasil validasi ke PostgreSQL")
+		handleRouteError(w, err, "Gagal memvalidasi naskah dengan packages/dsl-rust")
 		return
 	}
 
@@ -268,83 +399,469 @@ func (h *Handler) handleListValidations(w http.ResponseWriter, r *http.Request) 
 	id := r.PathValue("id")
 	runs, err := h.repo.ListValidationRuns(r.Context(), id)
 	if err != nil {
-		if errors.Is(err, library.ErrInvalidInput) {
-			writeError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		log.Printf("list validations failed: %v", err)
-		writeDBError(w, err, "Gagal mengambil riwayat validasi dari database")
+		handleRouteError(w, err, "Gagal mengambil riwayat validasi dari database")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"data": runs})
 }
 
-func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any) error {
-	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
-	dec := json.NewDecoder(r.Body)
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(dst); err != nil {
-		return err
+func handleBodyDecodeError(w http.ResponseWriter, err error) {
+	if errors.Is(err, errBodyTooLarge) {
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{
+			"error": "Ukuran body permintaan melebihi batas 1 MB",
+		})
+		return
+	}
+	writeJSON(w, http.StatusBadRequest, map[string]string{
+		"error": "Format JSON permintaan tidak valid",
+	})
+}
+
+func handleRouteError(w http.ResponseWriter, err error, fallbackMessage string) {
+	switch {
+	case errors.Is(err, library.ErrInvalidInput):
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"error": unwrapLeafMessage(err),
+		})
+	case errors.Is(err, library.ErrNotFound):
+		writeJSON(w, http.StatusNotFound, map[string]string{
+			"error": "Naskah konten tidak ditemukan",
+		})
+	case errors.Is(err, library.ErrConflict):
+		writeJSON(w, http.StatusConflict, map[string]string{
+			"code":  "VERSION_CONFLICT",
+			"error": "Naskah ini sudah diubah orang lain",
+		})
+	case errors.Is(err, db.ErrDatabaseUnavailable) || db.IsDatabaseConnectivityError(err):
+		msg := "Database PostgreSQL tidak dapat dijangkau melalui DATABASE_URL. Periksa status server PostgreSQL online dan kredensial koneksi."
+		var unavail *db.UnavailableError
+		if errors.As(err, &unavail) {
+			msg = unavail.Message
+		}
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+			"code":    "DATABASE_UNAVAILABLE",
+			"error":   msg,
+			"details": db.SanitizeDBErrorDetails(err),
+		})
+	default:
+		log.Printf("[contenthub-api] %s: %s", fallbackMessage, db.SanitizeDBErrorDetails(err))
+		writeJSON(w, http.StatusInternalServerError, map[string]string{
+			"error": fallbackMessage,
+		})
+	}
+}
+
+func unwrapLeafMessage(err error) string {
+	type multiUnwrapper interface {
+		Unwrap() []error
+	}
+	if multi, ok := err.(multiUnwrapper); ok {
+		parts := multi.Unwrap()
+		if len(parts) > 1 {
+			return parts[len(parts)-1].Error()
+		}
+	}
+	msg := err.Error()
+	const prefix = "invalid input: "
+	if idx := strings.Index(msg, prefix); idx >= 0 {
+		return strings.TrimSpace(msg[idx+len(prefix):])
+	}
+	return msg
+}
+
+func readStrictJSONObject(w http.ResponseWriter, r *http.Request, allowEmpty bool) (map[string]json.RawMessage, error) {
+	if r.Body == nil {
+		if allowEmpty {
+			return nil, nil
+		}
+		return nil, errors.New("empty body")
+	}
+
+	limited := http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
+	rawBytes, err := io.ReadAll(limited)
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			return nil, errBodyTooLarge
+		}
+		return nil, err
+	}
+
+	trimmed := bytes.TrimSpace(rawBytes)
+	if len(trimmed) == 0 {
+		if allowEmpty {
+			return nil, nil
+		}
+		return nil, errors.New("empty body")
+	}
+	if bytes.Equal(trimmed, []byte("null")) {
+		if allowEmpty {
+			return nil, nil
+		}
+		return nil, errors.New("null body")
+	}
+	if trimmed[0] != '{' {
+		return nil, errors.New("body must be a JSON object")
+	}
+
+	var obj map[string]json.RawMessage
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	if err := dec.Decode(&obj); err != nil {
+		return nil, err
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return nil, errors.New("unexpected trailing JSON token")
+	}
+	if obj == nil {
+		return nil, errors.New("body must be a JSON object")
+	}
+	return obj, nil
+}
+
+func checkAllowedKeys(obj map[string]json.RawMessage, allowed map[string]bool) error {
+	for key := range obj {
+		if !allowed[key] {
+			return errors.Join(library.ErrInvalidInput, fmt.Errorf("Field tidak dikenal pada permintaan: %s", key))
+		}
 	}
 	return nil
 }
 
-func decodeOptionalJSONBody(w http.ResponseWriter, r *http.Request, dst any) error {
-	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
-	dec := json.NewDecoder(r.Body)
-	if err := dec.Decode(dst); err != nil && !errors.Is(err, io.EOF) {
-		return err
+func isJSONNull(raw json.RawMessage) bool {
+	return bytes.Equal(bytes.TrimSpace(raw), []byte("null"))
+}
+
+func parseJSONString(raw json.RawMessage) (string, bool) {
+	if isJSONNull(raw) {
+		return "", false
 	}
-	return nil
+	var s string
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return "", false
+	}
+	return s, true
+}
+
+func parseJSONStrictInt(raw json.RawMessage) (int, bool) {
+	if isJSONNull(raw) {
+		return 0, false
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return 0, false
+	}
+	var f float64
+	if err := json.Unmarshal(trimmed, &f); err != nil {
+		return 0, false
+	}
+	if math.IsNaN(f) || math.IsInf(f, 0) || math.Trunc(f) != f {
+		return 0, false
+	}
+	if f < 1 || f > 2_147_483_647 {
+		return 0, false
+	}
+	return int(f), true
+}
+
+func parseOptionalUUIDField(raw json.RawMessage, fieldName string) (*string, error) {
+	if isJSONNull(raw) {
+		return nil, nil
+	}
+	str, ok := parseJSONString(raw)
+	if !ok {
+		return nil, errors.Join(library.ErrInvalidInput, fmt.Errorf("%s tidak valid", fieldName))
+	}
+	trimmed := strings.TrimSpace(str)
+	if trimmed == "" {
+		return nil, nil
+	}
+	if !library.IsValidUUID(trimmed) {
+		return nil, errors.Join(library.ErrInvalidInput, fmt.Errorf("%s tidak valid", fieldName))
+	}
+	return &trimmed, nil
+}
+
+func parseCreateSeriesInput(obj map[string]json.RawMessage) (library.CreateSeriesInput, error) {
+	if err := checkAllowedKeys(obj, map[string]bool{
+		"workspace_id": true,
+		"name":         true,
+		"description":  true,
+	}); err != nil {
+		return library.CreateSeriesInput{}, err
+	}
+
+	rawName, hasName := obj["name"]
+	nameStr, ok := parseJSONString(rawName)
+	if !hasName || !ok {
+		return library.CreateSeriesInput{}, errors.Join(library.ErrInvalidInput, errors.New("nama seri harus 2–150 karakter"))
+	}
+	name := strings.TrimSpace(nameStr)
+	if len(name) < 2 || len(name) > 150 {
+		return library.CreateSeriesInput{}, errors.Join(library.ErrInvalidInput, errors.New("nama seri harus 2–150 karakter"))
+	}
+
+	description := ""
+	if rawDesc, exists := obj["description"]; exists && !isJSONNull(rawDesc) {
+		descStr, ok := parseJSONString(rawDesc)
+		if !ok {
+			return library.CreateSeriesInput{}, errors.Join(library.ErrInvalidInput, errors.New("description harus berupa teks"))
+		}
+		description = strings.TrimSpace(descStr)
+	}
+
+	wsID := library.DefaultWorkspaceID
+	if rawWS, exists := obj["workspace_id"]; exists && !isJSONNull(rawWS) {
+		wsStr, ok := parseJSONString(rawWS)
+		if !ok {
+			return library.CreateSeriesInput{}, errors.Join(library.ErrInvalidInput, errors.New("workspace_id harus berformat UUID yang valid"))
+		}
+		resolved, err := library.ResolveWorkspaceID(wsStr)
+		if err != nil {
+			return library.CreateSeriesInput{}, err
+		}
+		wsID = resolved
+	}
+
+	return library.CreateSeriesInput{
+		WorkspaceID: wsID,
+		Name:        name,
+		Description: description,
+	}, nil
+}
+
+func parseCreateContentInput(obj map[string]json.RawMessage) (library.CreateContentInput, error) {
+	if err := checkAllowedKeys(obj, map[string]bool{
+		"workspace_id":      true,
+		"series_id":         true,
+		"parent_content_id": true,
+		"title":             true,
+		"content_type":      true,
+		"hook_type":         true,
+		"script_dsl":        true,
+	}); err != nil {
+		return library.CreateContentInput{}, err
+	}
+
+	rawTitle, hasTitle := obj["title"]
+	titleStr, ok := parseJSONString(rawTitle)
+	if !hasTitle || !ok {
+		return library.CreateContentInput{}, errors.Join(library.ErrInvalidInput, errors.New("judul konten harus 3–200 karakter"))
+	}
+	title := strings.TrimSpace(titleStr)
+	if len(title) < 3 || len(title) > 200 {
+		return library.CreateContentInput{}, errors.Join(library.ErrInvalidInput, errors.New("judul konten harus 3–200 karakter"))
+	}
+
+	wsID := library.DefaultWorkspaceID
+	if rawWS, exists := obj["workspace_id"]; exists && !isJSONNull(rawWS) {
+		wsStr, ok := parseJSONString(rawWS)
+		if !ok {
+			return library.CreateContentInput{}, errors.Join(library.ErrInvalidInput, errors.New("workspace_id harus berformat UUID yang valid"))
+		}
+		resolved, err := library.ResolveWorkspaceID(wsStr)
+		if err != nil {
+			return library.CreateContentInput{}, err
+		}
+		wsID = resolved
+	}
+
+	var seriesID *string
+	if rawSeries, exists := obj["series_id"]; exists {
+		parsed, err := parseOptionalUUIDField(rawSeries, "series_id")
+		if err != nil {
+			return library.CreateContentInput{}, err
+		}
+		seriesID = parsed
+	}
+
+	var parentID *string
+	if rawParent, exists := obj["parent_content_id"]; exists {
+		parsed, err := parseOptionalUUIDField(rawParent, "parent_content_id")
+		if err != nil {
+			return library.CreateContentInput{}, err
+		}
+		parentID = parsed
+	}
+
+	contentType := "education"
+	if rawCT, exists := obj["content_type"]; exists && !isJSONNull(rawCT) {
+		ctStr, ok := parseJSONString(rawCT)
+		if !ok {
+			return library.CreateContentInput{}, errors.Join(library.ErrInvalidInput, errors.New("content_type harus education, general, atau viral"))
+		}
+		validated, err := library.ValidateContentType(ctStr)
+		if err != nil {
+			return library.CreateContentInput{}, err
+		}
+		contentType = validated
+	}
+
+	var hookType *string
+	if rawHT, exists := obj["hook_type"]; exists && !isJSONNull(rawHT) {
+		htStr, ok := parseJSONString(rawHT)
+		if !ok {
+			return library.CreateContentInput{}, errors.Join(library.ErrInvalidInput, errors.New("hook_type harus berupa teks"))
+		}
+		if trimmed := strings.TrimSpace(htStr); trimmed != "" {
+			hookType = &trimmed
+		}
+	}
+
+	scriptDSL := ""
+	if rawScript, exists := obj["script_dsl"]; exists && !isJSONNull(rawScript) {
+		scriptStr, ok := parseJSONString(rawScript)
+		if !ok {
+			return library.CreateContentInput{}, errors.Join(library.ErrInvalidInput, errors.New("script_dsl harus berupa teks"))
+		}
+		scriptDSL = scriptStr
+	}
+
+	return library.CreateContentInput{
+		WorkspaceID:     wsID,
+		SeriesID:        seriesID,
+		ParentContentID: parentID,
+		Title:           title,
+		ContentType:     contentType,
+		HookType:        hookType,
+		ScriptDSL:       scriptDSL,
+	}, nil
+}
+
+func parseUpdateContentInput(obj map[string]json.RawMessage) (library.UpdateContentInput, error) {
+	if err := checkAllowedKeys(obj, map[string]bool{
+		"version":      true,
+		"series_id":    true,
+		"title":        true,
+		"content_type": true,
+		"hook_type":    true,
+		"script_dsl":   true,
+		"status":       true,
+	}); err != nil {
+		return library.UpdateContentInput{}, err
+	}
+
+	rawVer, hasVer := obj["version"]
+	version, ok := parseJSONStrictInt(rawVer)
+	if !hasVer || !ok {
+		return library.UpdateContentInput{}, errors.Join(library.ErrInvalidInput, errors.New("version wajib berupa bilangan bulat >= 1"))
+	}
+
+	result := library.UpdateContentInput{
+		Version: version,
+	}
+
+	if rawSeries, exists := obj["series_id"]; exists {
+		result.HasSeriesID = true
+		parsed, err := parseOptionalUUIDField(rawSeries, "series_id")
+		if err != nil {
+			return library.UpdateContentInput{}, err
+		}
+		result.SeriesID = parsed
+	}
+
+	if rawTitle, exists := obj["title"]; exists {
+		titleStr, ok := parseJSONString(rawTitle)
+		if !ok {
+			return library.UpdateContentInput{}, errors.Join(library.ErrInvalidInput, errors.New("judul konten harus 3–200 karakter"))
+		}
+		trimmed := strings.TrimSpace(titleStr)
+		if len(trimmed) < 3 || len(trimmed) > 200 {
+			return library.UpdateContentInput{}, errors.Join(library.ErrInvalidInput, errors.New("judul konten harus 3–200 karakter"))
+		}
+		result.Title = &trimmed
+	}
+
+	if rawCT, exists := obj["content_type"]; exists {
+		ctStr, ok := parseJSONString(rawCT)
+		if !ok {
+			return library.UpdateContentInput{}, errors.Join(library.ErrInvalidInput, errors.New("content_type harus education, general, atau viral"))
+		}
+		validated, err := library.ValidateContentType(ctStr)
+		if err != nil {
+			return library.UpdateContentInput{}, err
+		}
+		result.ContentType = &validated
+	}
+
+	if rawHT, exists := obj["hook_type"]; exists {
+		result.HasHookType = true
+		if isJSONNull(rawHT) {
+			result.HookType = nil
+		} else {
+			htStr, ok := parseJSONString(rawHT)
+			if !ok {
+				return library.UpdateContentInput{}, errors.Join(library.ErrInvalidInput, errors.New("hook_type harus berupa teks"))
+			}
+			if trimmed := strings.TrimSpace(htStr); trimmed != "" {
+				result.HookType = &trimmed
+			}
+		}
+	}
+
+	if rawScript, exists := obj["script_dsl"]; exists {
+		scriptStr, ok := parseJSONString(rawScript)
+		if !ok {
+			return library.UpdateContentInput{}, errors.Join(library.ErrInvalidInput, errors.New("script_dsl harus berupa teks"))
+		}
+		result.ScriptDSL = &scriptStr
+	}
+
+	if rawStatus, exists := obj["status"]; exists {
+		statusStr, ok := parseJSONString(rawStatus)
+		if !ok {
+			return library.UpdateContentInput{}, errors.Join(library.ErrInvalidInput, errors.New("status konten tidak valid"))
+		}
+		validated, err := library.ValidateStatus(statusStr)
+		if err != nil {
+			return library.UpdateContentInput{}, err
+		}
+		result.Status = &validated
+	}
+
+	return result, nil
+}
+
+func parseValidateContentInput(obj map[string]json.RawMessage) (library.ValidateContentInput, error) {
+	if obj == nil {
+		return library.ValidateContentInput{DefaultPlatform: "tiktok"}, nil
+	}
+	if err := checkAllowedKeys(obj, map[string]bool{
+		"default_platform": true,
+		"version":          true,
+	}); err != nil {
+		return library.ValidateContentInput{}, err
+	}
+
+	platform := "tiktok"
+	if rawPlat, exists := obj["default_platform"]; exists && !isJSONNull(rawPlat) {
+		platStr, ok := parseJSONString(rawPlat)
+		if !ok {
+			return library.ValidateContentInput{}, errors.Join(library.ErrInvalidInput, errors.New("default_platform harus tiktok, youtube_shorts, atau instagram_reels"))
+		}
+		validated, err := library.ValidatePlatform(platStr)
+		if err != nil {
+			return library.ValidateContentInput{}, err
+		}
+		platform = validated
+	}
+
+	result := library.ValidateContentInput{
+		DefaultPlatform: platform,
+	}
+	if rawVer, exists := obj["version"]; exists {
+		ver, ok := parseJSONStrictInt(rawVer)
+		if !ok {
+			return library.ValidateContentInput{}, errors.Join(library.ErrInvalidInput, errors.New("version wajib berupa bilangan bulat >= 1"))
+		}
+		result.Version = &ver
+	}
+
+	return result, nil
 }
 
 func writeJSON(w http.ResponseWriter, statusCode int, body any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(statusCode)
 	_ = json.NewEncoder(w).Encode(body)
-}
-
-func writeError(w http.ResponseWriter, statusCode int, message string) {
-	writeJSON(w, statusCode, map[string]string{"error": message})
-}
-
-func writeDBError(w http.ResponseWriter, err error, fallbackMessage string) {
-	if isDatabaseConnectivityError(err) {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]string{
-			"code":  "DATABASE_UNAVAILABLE",
-			"error": "Database PostgreSQL tidak dapat dijangkau. Pastikan layanan PostgreSQL aktif.",
-		})
-		return
-	}
-	writeError(w, http.StatusInternalServerError, fallbackMessage)
-}
-
-func isDatabaseConnectivityError(err error) bool {
-	if err == nil {
-		return false
-	}
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "connection refused") ||
-		strings.Contains(msg, "failed to connect") ||
-		strings.Contains(msg, "dial error") ||
-		strings.Contains(msg, "i/o timeout") ||
-		strings.Contains(msg, "deadline exceeded") ||
-		strings.Contains(msg, "connection reset")
-}
-
-func withLocalCORS(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		origin := r.Header.Get("Origin")
-		if origin != "" && (strings.HasPrefix(origin, "http://localhost:") || strings.HasPrefix(origin, "http://127.0.0.1:")) {
-			w.Header().Set("Access-Control-Allow-Origin", origin)
-			w.Header().Set("Vary", "Origin")
-			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PATCH, OPTIONS")
-			w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
-		}
-		if r.Method == http.MethodOptions {
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-		next.ServeHTTP(w, r)
-	})
 }
