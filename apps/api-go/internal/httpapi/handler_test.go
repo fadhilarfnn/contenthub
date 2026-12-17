@@ -817,7 +817,10 @@ func TestValidateMidValidationRaceReturns409(t *testing.T) {
 	// Pastikan hasil validasi lama tidak tersimpan dan perubahan user lain tetap utuh
 	runsReq, _ := http.NewRequest(http.MethodGet, baseURL+"/api/v1/contents/"+created.ID+"/validations", nil)
 	runsReq.Header.Set("Cookie", cookiePair)
-	runsRes, _ := client.Do(runsReq)
+	runsRes, err := client.Do(runsReq)
+	if err != nil {
+		t.Fatalf("get validations failed: %v", err)
+	}
 	defer runsRes.Body.Close()
 	var runsBody struct {
 		Data []library.ValidationRunResult `json:"data"`
@@ -829,7 +832,10 @@ func TestValidateMidValidationRaceReturns409(t *testing.T) {
 
 	latestReq, _ := http.NewRequest(http.MethodGet, baseURL+"/api/v1/contents/"+created.ID, nil)
 	latestReq.Header.Set("Cookie", cookiePair)
-	latestRes, _ := client.Do(latestReq)
+	latestRes, err := client.Do(latestReq)
+	if err != nil {
+		t.Fatalf("get content failed: %v", err)
+	}
 	defer latestRes.Body.Close()
 	var latest library.MasterContent
 	_ = json.NewDecoder(latestRes.Body).Decode(&latest)
