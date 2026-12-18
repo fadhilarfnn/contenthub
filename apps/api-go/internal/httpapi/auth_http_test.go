@@ -100,7 +100,7 @@ func TestHTTPAuthFlow(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewRunnerFromEnv failed: %v", err)
 	}
-	srv := httptest.NewServer(httpapi.NewRouter(newInMemoryStore(), runner, authCtrl))
+	srv := httptest.NewServer(httpapi.NewRouter(newInMemoryStore(), runner, authCtrl, nil))
 	defer srv.Close()
 	client := srv.Client()
 	baseURL := srv.URL

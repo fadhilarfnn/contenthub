@@ -93,9 +93,11 @@ type fakeSQLPool struct {
 	t               *testing.T
 	stored          *storedMasterRow
 	runs            map[string]storedRun
+	assets          map[string]library.DriveAsset
 	recordedUpdates []recordedUpdate
 	txEvents        []string
 	nextRunSeq      int
+	nextAssetSeq    int
 }
 
 func (p *fakeSQLPool) Query(ctx context.Context, sql string, args ...any) (library.SQLRows, error) {
@@ -188,10 +190,12 @@ func (p *fakeSQLPool) Begin(ctx context.Context) (library.SQLTx, error) {
 }
 
 type fakeSQLTx struct {
-	pool       *fakeSQLPool
-	nextRunID  string
-	pendingRun *storedRun
-	active     bool
+	pool           *fakeSQLPool
+	nextRunID      string
+	pendingRun     *storedRun
+	pendingVersion *int
+	pendingAsset   *library.DriveAsset
+	active         bool
 }
 
 func (tx *fakeSQLTx) QueryRow(ctx context.Context, sql string, args ...any) library.SQLRow {
@@ -207,7 +211,7 @@ func (tx *fakeSQLTx) QueryRow(ctx context.Context, sql string, args ...any) libr
 		}}
 	}
 
-	if strings.Contains(sql, "UPDATE master_contents") {
+	if strings.Contains(sql, "UPDATE master_contents") && strings.Contains(sql, "current_validation_run_id") {
 		if !regexp.MustCompile(`WHERE id = \$1::uuid\s+AND version = \$4::integer`).MatchString(sql) {
 			tx.pool.t.Fatalf("expected optimistic lock WHERE clause in SaveValidationRun: %s", sql)
 		}
@@ -222,6 +226,60 @@ func (tx *fakeSQLTx) QueryRow(ctx context.Context, sql string, args ...any) libr
 		tx.pool.stored.currentValidationRunID = &runID
 		return &fakeSQLRow{scanFn: func(dest ...any) error {
 			*dest[0].(*string) = tx.pool.stored.id
+			return nil
+		}}
+	}
+
+	if strings.Contains(sql, "UPDATE master_contents") && strings.Contains(sql, "RETURNING version") {
+		if !regexp.MustCompile(`WHERE id = \$1::uuid\s+AND version = \$2::integer`).MatchString(sql) {
+			tx.pool.t.Fatalf("expected optimistic lock WHERE clause in LinkContentAsset: %s", sql)
+		}
+		expectedVersion := args[1].(int)
+		if tx.pool.stored.version != expectedVersion {
+			return &fakeSQLRow{scanFn: func(dest ...any) error {
+				return pgx.ErrNoRows
+			}}
+		}
+		nextVer := tx.pool.stored.version + 1
+		tx.pendingVersion = &nextVer
+		return &fakeSQLRow{scanFn: func(dest ...any) error {
+			*dest[0].(*int) = nextVer
+			return nil
+		}}
+	}
+
+	if strings.Contains(sql, "INSERT INTO drive_assets") {
+		contentID := args[0].(string)
+		driveFileID := args[1].(string)
+		if existing, ok := tx.pool.assets[driveFileID]; ok && existing.MasterContentID != contentID {
+			return &fakeSQLRow{scanFn: func(dest ...any) error {
+				return pgx.ErrNoRows
+			}}
+		}
+		tx.pool.nextAssetSeq++
+		now := time.Now().UTC()
+		asset := library.DriveAsset{
+			ID:              fmt.Sprintf("22222222-2222-2222-2222-%012d", tx.pool.nextAssetSeq),
+			MasterContentID: contentID,
+			DriveFileID:     driveFileID,
+			FileName:        args[2].(string),
+			AssetRole:       args[3].(string),
+			MimeType:        args[4].(string),
+			FileSizeBytes:   args[5].(*int64),
+			ThumbnailURL:    args[6].(*string),
+			LastSyncedAt:    now,
+		}
+		tx.pendingAsset = &asset
+		return &fakeSQLRow{scanFn: func(dest ...any) error {
+			*dest[0].(*string) = asset.ID
+			*dest[1].(*string) = asset.MasterContentID
+			*dest[2].(*string) = asset.DriveFileID
+			*dest[3].(*string) = asset.FileName
+			*dest[4].(*string) = asset.AssetRole
+			*dest[5].(*string) = asset.MimeType
+			*dest[6].(**int64) = asset.FileSizeBytes
+			*dest[7].(**string) = asset.ThumbnailURL
+			*dest[8].(*time.Time) = asset.LastSyncedAt
 			return nil
 		}}
 	}
@@ -246,6 +304,15 @@ func (tx *fakeSQLTx) Commit(ctx context.Context) error {
 	if tx.pendingRun != nil {
 		tx.pool.runs[tx.nextRunID] = *tx.pendingRun
 	}
+	if tx.pendingVersion != nil {
+		tx.pool.stored.version = *tx.pendingVersion
+	}
+	if tx.pendingAsset != nil {
+		if tx.pool.assets == nil {
+			tx.pool.assets = make(map[string]library.DriveAsset)
+		}
+		tx.pool.assets[tx.pendingAsset.DriveFileID] = *tx.pendingAsset
+	}
 	return nil
 }
 
@@ -256,6 +323,8 @@ func (tx *fakeSQLTx) Rollback(ctx context.Context) error {
 	tx.active = false
 	tx.pool.txEvents = append(tx.pool.txEvents, "ROLLBACK")
 	tx.pendingRun = nil
+	tx.pendingVersion = nil
+	tx.pendingAsset = nil
 	return nil
 }
 
@@ -407,5 +476,103 @@ func TestRepositoryAtomicOptimisticLockingAndScoreInvalidation(t *testing.T) {
 	}
 	if schemaEdited.Version != 4 || schemaEdited.LatestValidationScore != nil || schemaEdited.LatestValidationPassed != nil {
 		t.Fatalf("expected version=4 and nil validation fields after content_type change, got %+v", schemaEdited)
+	}
+}
+
+func TestRepositoryLinkContentAssetOptimisticLocking(t *testing.T) {
+	contentID := "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+	otherContentID := "dddddddd-dddd-dddd-dddd-dddddddddddd"
+	workspaceID := "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+	now := time.Now().UTC()
+
+	pool := &fakeSQLPool{
+		t: t,
+		stored: &storedMasterRow{
+			id:          contentID,
+			workspaceID: workspaceID,
+			title:       "Naskah Dengan Aset Video",
+			contentType: "education",
+			scriptDSL:   testCompliantScript,
+			status:      "validation_passed",
+			version:     1,
+			createdAt:   now,
+			updatedAt:   now,
+		},
+		runs: map[string]storedRun{},
+		assets: map[string]library.DriveAsset{
+			"drive_file_owned_by_other": {
+				ID:              "33333333-3333-3333-3333-333333333333",
+				MasterContentID: otherContentID,
+				DriveFileID:     "drive_file_owned_by_other",
+				FileName:        "other.mp4",
+				AssetRole:       "raw_video",
+				MimeType:        "video/mp4",
+				LastSyncedAt:    now,
+			},
+		},
+	}
+
+	repo := library.NewRepositoryWithProvider(&fakePoolProvider{pool: pool})
+	ctx := context.Background()
+	size := int64(2048000)
+
+	// 1. Stale version -> ROLLBACK + ErrConflict, nothing saved
+	pool.txEvents = nil
+	_, err := repo.LinkContentAsset(ctx, contentID, library.LinkDriveAssetInput{
+		DriveFileID:   "drive_file_1",
+		FileName:      "video.mp4",
+		AssetRole:     "raw_video",
+		MimeType:      "video/mp4",
+		FileSizeBytes: &size,
+	}, 99)
+	if !errors.Is(err, library.ErrConflict) {
+		t.Fatalf("expected ErrConflict on stale version, got %v", err)
+	}
+	if len(pool.txEvents) != 2 || pool.txEvents[0] != "BEGIN" || pool.txEvents[1] != "ROLLBACK" {
+		t.Fatalf("expected BEGIN/ROLLBACK on conflict, got %v", pool.txEvents)
+	}
+	if _, saved := pool.assets["drive_file_1"]; saved {
+		t.Fatalf("expected no asset persisted on conflict")
+	}
+
+	// 2. Drive file owned by another content -> ROLLBACK + ErrAssetConflict, version stays 1
+	pool.txEvents = nil
+	_, err = repo.LinkContentAsset(ctx, contentID, library.LinkDriveAssetInput{
+		DriveFileID:   "drive_file_owned_by_other",
+		FileName:      "other.mp4",
+		AssetRole:     "raw_video",
+		MimeType:      "video/mp4",
+		FileSizeBytes: &size,
+	}, 1)
+	if !errors.Is(err, library.ErrAssetConflict) {
+		t.Fatalf("expected ErrAssetConflict for asset linked elsewhere, got %v", err)
+	}
+	if len(pool.txEvents) != 2 || pool.txEvents[0] != "BEGIN" || pool.txEvents[1] != "ROLLBACK" {
+		t.Fatalf("expected BEGIN/ROLLBACK on asset conflict, got %v", pool.txEvents)
+	}
+	if pool.stored.version != 1 {
+		t.Fatalf("expected version to stay 1 after rollback, got %d", pool.stored.version)
+	}
+
+	// 3. Matching version=1 -> COMMIT + version bumped to 2
+	pool.txEvents = nil
+	linked, err := repo.LinkContentAsset(ctx, contentID, library.LinkDriveAssetInput{
+		DriveFileID:   "drive_file_1",
+		FileName:      "video.mp4",
+		AssetRole:     "raw_video",
+		MimeType:      "video/mp4",
+		FileSizeBytes: &size,
+	}, 1)
+	if err != nil {
+		t.Fatalf("expected LinkContentAsset to succeed, got %v", err)
+	}
+	if len(pool.txEvents) != 2 || pool.txEvents[0] != "BEGIN" || pool.txEvents[1] != "COMMIT" {
+		t.Fatalf("expected BEGIN/COMMIT on link success, got %v", pool.txEvents)
+	}
+	if linked.ContentVersion != 2 || pool.stored.version != 2 {
+		t.Fatalf("expected ContentVersion=2, got %d (stored=%d)", linked.ContentVersion, pool.stored.version)
+	}
+	if _, saved := pool.assets["drive_file_1"]; !saved {
+		t.Fatalf("expected drive_file_1 saved after commit")
 	}
 }

@@ -73,15 +73,20 @@ type inMemoryLibraryStore struct {
 	contents               map[string]library.MasterContent
 	contentOrder           []string
 	validations            map[string][]library.ValidationRunResult
+	assets                 map[string][]library.DriveAsset
+	assetByDriveID         map[string]string
 	failWithDBUnavailable  bool
 	onBeforeSaveValidation func(contentID string, expectedVersion int)
+	onBeforeLinkAsset      func(contentID string, expectedVersion int)
 }
 
 func newInMemoryStore() *inMemoryLibraryStore {
 	return &inMemoryLibraryStore{
-		series:      make(map[string]library.Series),
-		contents:    make(map[string]library.MasterContent),
-		validations: make(map[string][]library.ValidationRunResult),
+		series:         make(map[string]library.Series),
+		contents:       make(map[string]library.MasterContent),
+		validations:    make(map[string][]library.ValidationRunResult),
+		assets:         make(map[string][]library.DriveAsset),
+		assetByDriveID: make(map[string]string),
 	}
 }
 
@@ -366,6 +371,104 @@ func (s *inMemoryLibraryStore) ListValidationRuns(ctx context.Context, contentID
 	return list, nil
 }
 
+func (s *inMemoryLibraryStore) ListContentAssets(ctx context.Context, contentID string) ([]library.DriveAsset, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.ensureAvailable(); err != nil {
+		return nil, err
+	}
+	if !library.IsValidUUID(contentID) {
+		return nil, errors.Join(library.ErrInvalidInput, errors.New("id konten tidak valid"))
+	}
+	if _, ok := s.contents[contentID]; !ok {
+		return nil, library.ErrNotFound
+	}
+	list := s.assets[contentID]
+	if list == nil {
+		return []library.DriveAsset{}, nil
+	}
+	return append([]library.DriveAsset(nil), list...), nil
+}
+
+func (s *inMemoryLibraryStore) LinkContentAsset(
+	ctx context.Context,
+	contentID string,
+	input library.LinkDriveAssetInput,
+	expectedVersion int,
+) (library.LinkedDriveAssetResponse, error) {
+	if s.onBeforeLinkAsset != nil {
+		s.onBeforeLinkAsset(contentID, expectedVersion)
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.ensureAvailable(); err != nil {
+		return library.LinkedDriveAssetResponse{}, err
+	}
+	if !library.IsValidUUID(contentID) {
+		return library.LinkedDriveAssetResponse{}, errors.Join(library.ErrInvalidInput, errors.New("id konten tidak valid"))
+	}
+	current, ok := s.contents[contentID]
+	if !ok {
+		return library.LinkedDriveAssetResponse{}, library.ErrNotFound
+	}
+	if current.Version != expectedVersion {
+		return library.LinkedDriveAssetResponse{}, library.ErrConflict
+	}
+	if owner, exists := s.assetByDriveID[input.DriveFileID]; exists && owner != contentID {
+		return library.LinkedDriveAssetResponse{}, library.ErrAssetConflict
+	}
+
+	role, err := library.ValidateAssetRole(input.AssetRole)
+	if err != nil {
+		return library.LinkedDriveAssetResponse{}, err
+	}
+
+	now := time.Now().UTC()
+	var saved library.DriveAsset
+	existingList := s.assets[contentID]
+	updatedExisting := false
+	for i := range existingList {
+		if existingList[i].DriveFileID == input.DriveFileID {
+			existingList[i].FileName = input.FileName
+			existingList[i].AssetRole = role
+			existingList[i].MimeType = input.MimeType
+			existingList[i].FileSizeBytes = input.FileSizeBytes
+			existingList[i].ThumbnailURL = input.ThumbnailURL
+			existingList[i].LastSyncedAt = now
+			saved = existingList[i]
+			updatedExisting = true
+			break
+		}
+	}
+	if !updatedExisting {
+		saved = library.DriveAsset{
+			ID:              s.nextUUID(),
+			MasterContentID: contentID,
+			DriveFileID:     input.DriveFileID,
+			FileName:        input.FileName,
+			AssetRole:       role,
+			MimeType:        input.MimeType,
+			FileSizeBytes:   input.FileSizeBytes,
+			ThumbnailURL:    input.ThumbnailURL,
+			LastSyncedAt:    now,
+		}
+		s.assets[contentID] = append([]library.DriveAsset{saved}, existingList...)
+	} else {
+		s.assets[contentID] = existingList
+	}
+	s.assetByDriveID[input.DriveFileID] = contentID
+
+	current.Version++
+	current.UpdatedAt = now
+	s.contents[contentID] = current
+
+	return library.LinkedDriveAssetResponse{
+		DriveAsset:     saved,
+		ContentVersion: current.Version,
+	}, nil
+}
+
 type stubTokenVerifier struct {
 	fn func(ctx context.Context, idToken, expectedAudience string) (auth.VerifiedGoogleIdentity, error)
 }
@@ -423,7 +526,7 @@ func TestOpenAPIRoutesSeriesContentValidationAndOutage(t *testing.T) {
 		},
 	})
 
-	srv := httptest.NewServer(httpapi.NewRouter(repo, runner, authCtrl))
+	srv := httptest.NewServer(httpapi.NewRouter(repo, runner, authCtrl, nil))
 	defer srv.Close()
 	client := srv.Client()
 	baseURL := srv.URL
@@ -757,7 +860,7 @@ func TestValidateMidValidationRaceReturns409(t *testing.T) {
 		},
 	})
 
-	srv := httptest.NewServer(httpapi.NewRouter(repo, runner, authCtrl))
+	srv := httptest.NewServer(httpapi.NewRouter(repo, runner, authCtrl, nil))
 	defer srv.Close()
 	client := srv.Client()
 	baseURL := srv.URL

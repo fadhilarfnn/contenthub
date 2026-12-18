@@ -22,6 +22,7 @@ import (
 
 	"github.com/contenthub/monorepo/apps/api-go/internal/auth"
 	"github.com/contenthub/monorepo/apps/api-go/internal/db"
+	"github.com/contenthub/monorepo/apps/api-go/internal/drive"
 	"github.com/contenthub/monorepo/apps/api-go/internal/dsl"
 	"github.com/contenthub/monorepo/apps/api-go/internal/httpapi"
 	"github.com/contenthub/monorepo/apps/api-go/internal/library"
@@ -73,10 +74,11 @@ func main() {
 	}
 
 	authCtrl := auth.NewController(auth.Options{})
+	driveClient := drive.NewClient(drive.Options{})
 
 	server := &http.Server{
 		Addr:              addr,
-		Handler:           httpapi.NewRouter(repo, dslRunner, authCtrl),
+		Handler:           httpapi.NewRouter(repo, dslRunner, authCtrl, driveClient),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      20 * time.Second,

@@ -21,6 +21,7 @@ import (
 
 	"github.com/contenthub/monorepo/apps/api-go/internal/auth"
 	"github.com/contenthub/monorepo/apps/api-go/internal/db"
+	"github.com/contenthub/monorepo/apps/api-go/internal/drive"
 	"github.com/contenthub/monorepo/apps/api-go/internal/dsl"
 	"github.com/contenthub/monorepo/apps/api-go/internal/library"
 )
@@ -37,16 +38,26 @@ type Handler struct {
 	repo      library.Store
 	validator ScriptValidator
 	auth      *auth.Controller
+	drive     drive.Service
 }
 
-func NewRouter(repo library.Store, validator ScriptValidator, authCtrl *auth.Controller) http.Handler {
+func NewRouter(
+	repo library.Store,
+	validator ScriptValidator,
+	authCtrl *auth.Controller,
+	driveClient drive.Service,
+) http.Handler {
 	if authCtrl == nil {
 		authCtrl = auth.NewController(auth.Options{})
+	}
+	if driveClient == nil {
+		driveClient = drive.NewClient(drive.Options{Getenv: func(string) string { return "" }})
 	}
 	h := &Handler{
 		repo:      repo,
 		validator: validator,
 		auth:      authCtrl,
+		drive:     driveClient,
 	}
 
 	rootMux := http.NewServeMux()
@@ -73,6 +84,9 @@ func NewRouter(repo library.Store, validator ScriptValidator, authCtrl *auth.Con
 	v1Mux.HandleFunc("PATCH /api/v1/contents/{id}", h.handleUpdateContent)
 	v1Mux.HandleFunc("POST /api/v1/contents/{id}/validate", h.handleValidateContent)
 	v1Mux.HandleFunc("GET /api/v1/contents/{id}/validations", h.handleListValidations)
+	v1Mux.HandleFunc("GET /api/v1/contents/{id}/assets", h.handleListContentAssets)
+	v1Mux.HandleFunc("POST /api/v1/contents/{id}/assets", h.handleLinkContentAsset)
+	v1Mux.HandleFunc("GET /api/v1/drive/files", h.handleListDriveFiles)
 	v1Mux.HandleFunc("/api/v1/", h.handleAPINotFound)
 	v1Protected := authCtrl.RequireSession(authCtrl.RequireCSRF(v1Mux))
 	rootMux.Handle("/api/v1/", v1Protected)
@@ -405,6 +419,106 @@ func (h *Handler) handleListValidations(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusOK, map[string]any{"data": runs})
 }
 
+func (h *Handler) handleListDriveFiles(w http.ResponseWriter, r *http.Request) {
+	files, err := h.drive.ListVideoFiles(r.Context())
+	if err != nil {
+		handleDriveError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"data": files})
+}
+
+func (h *Handler) handleListContentAssets(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	assets, err := h.repo.ListContentAssets(r.Context(), id)
+	if err != nil {
+		handleRouteError(w, err, "Gagal mengambil daftar aset Google Drive dari database")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"data": assets})
+}
+
+func (h *Handler) handleLinkContentAsset(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	obj, err := readStrictJSONObject(w, r, false)
+	if err != nil {
+		handleBodyDecodeError(w, err)
+		return
+	}
+
+	reqInput, err := parseLinkDriveAssetRequest(obj)
+	if err != nil {
+		handleRouteError(w, err, "Gagal menautkan aset Google Drive")
+		return
+	}
+
+	content, err := h.repo.GetContent(r.Context(), id)
+	if err != nil {
+		handleRouteError(w, err, "Gagal memuat naskah konten")
+		return
+	}
+	if content.Version != reqInput.Version {
+		handleRouteError(w, library.ErrConflict, "Gagal menautkan aset Google Drive")
+		return
+	}
+
+	meta, err := h.drive.GetFileInFolder(r.Context(), reqInput.DriveFileID)
+	if err != nil {
+		handleDriveError(w, err)
+		return
+	}
+
+	linked, err := h.repo.LinkContentAsset(r.Context(), content.ID, library.LinkDriveAssetInput{
+		DriveFileID:   meta.ID,
+		FileName:      meta.Name,
+		AssetRole:     reqInput.AssetRole,
+		MimeType:      meta.MimeType,
+		FileSizeBytes: meta.SizeBytes,
+		ThumbnailURL:  meta.ThumbnailURL,
+		ChecksumMD5:   meta.ChecksumMD5,
+	}, reqInput.Version)
+	if err != nil {
+		handleRouteError(w, err, "Gagal menyimpan tautan aset Google Drive ke database")
+		return
+	}
+
+	writeJSON(w, http.StatusCreated, linked)
+}
+
+func handleDriveError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, drive.ErrDriveNotConfigured):
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+			"code":  "DRIVE_NOT_CONFIGURED",
+			"error": drive.ErrDriveNotConfigured.Error(),
+		})
+	case errors.Is(err, drive.ErrDriveFileOutsideFolder):
+		writeJSON(w, http.StatusForbidden, map[string]string{
+			"code":  "DRIVE_FILE_OUTSIDE_FOLDER",
+			"error": drive.ErrDriveFileOutsideFolder.Error(),
+		})
+	case errors.Is(err, drive.ErrDriveFileNotFound):
+		writeJSON(w, http.StatusNotFound, map[string]string{
+			"code":  "DRIVE_FILE_NOT_FOUND",
+			"error": drive.ErrDriveFileNotFound.Error(),
+		})
+	case errors.Is(err, drive.ErrDriveInvalidFile):
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"error": drive.ErrDriveInvalidFile.Error(),
+		})
+	case errors.Is(err, drive.ErrDriveUnavailable):
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+			"code":  "DRIVE_UNAVAILABLE",
+			"error": drive.ErrDriveUnavailable.Error(),
+		})
+	default:
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+			"code":  "DRIVE_UNAVAILABLE",
+			"error": drive.ErrDriveUnavailable.Error(),
+		})
+	}
+}
+
 func handleBodyDecodeError(w http.ResponseWriter, err error) {
 	if errors.Is(err, errBodyTooLarge) {
 		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{
@@ -431,6 +545,11 @@ func handleRouteError(w http.ResponseWriter, err error, fallbackMessage string) 
 		writeJSON(w, http.StatusConflict, map[string]string{
 			"code":  "VERSION_CONFLICT",
 			"error": "Naskah ini sudah diubah orang lain",
+		})
+	case errors.Is(err, library.ErrAssetConflict):
+		writeJSON(w, http.StatusConflict, map[string]string{
+			"code":  "ASSET_ALREADY_LINKED",
+			"error": library.ErrAssetConflict.Error(),
 		})
 	case errors.Is(err, db.ErrDatabaseUnavailable) || db.IsDatabaseConnectivityError(err):
 		msg := "Database PostgreSQL tidak dapat dijangkau melalui DATABASE_URL. Periksa status server PostgreSQL online dan kredensial koneksi."
@@ -858,6 +977,57 @@ func parseValidateContentInput(obj map[string]json.RawMessage) (library.Validate
 	}
 
 	return result, nil
+}
+
+type linkDriveAssetRequestInput struct {
+	DriveFileID string
+	Version     int
+	AssetRole   string
+}
+
+func parseLinkDriveAssetRequest(obj map[string]json.RawMessage) (linkDriveAssetRequestInput, error) {
+	if err := checkAllowedKeys(obj, map[string]bool{
+		"drive_file_id": true,
+		"version":       true,
+		"asset_role":    true,
+	}); err != nil {
+		return linkDriveAssetRequestInput{}, err
+	}
+
+	rawFileID, hasFileID := obj["drive_file_id"]
+	fileIDStr, ok := parseJSONString(rawFileID)
+	if !hasFileID || !ok {
+		return linkDriveAssetRequestInput{}, errors.Join(library.ErrInvalidInput, errors.New("drive_file_id wajib diisi"))
+	}
+	trimmedID := strings.TrimSpace(fileIDStr)
+	if trimmedID == "" || len(trimmedID) > 128 {
+		return linkDriveAssetRequestInput{}, errors.Join(library.ErrInvalidInput, errors.New("drive_file_id wajib diisi (1–128 karakter)"))
+	}
+
+	rawVer, hasVer := obj["version"]
+	version, ok := parseJSONStrictInt(rawVer)
+	if !hasVer || !ok {
+		return linkDriveAssetRequestInput{}, errors.Join(library.ErrInvalidInput, errors.New("version wajib berupa bilangan bulat >= 1"))
+	}
+
+	assetRole := "raw_video"
+	if rawRole, exists := obj["asset_role"]; exists && !isJSONNull(rawRole) {
+		roleStr, ok := parseJSONString(rawRole)
+		if !ok {
+			return linkDriveAssetRequestInput{}, errors.Join(library.ErrInvalidInput, errors.New("asset_role harus script_md, raw_video, final_vertical, atau thumbnail"))
+		}
+		validated, err := library.ValidateAssetRole(roleStr)
+		if err != nil {
+			return linkDriveAssetRequestInput{}, err
+		}
+		assetRole = validated
+	}
+
+	return linkDriveAssetRequestInput{
+		DriveFileID: trimmedID,
+		Version:     version,
+		AssetRole:   assetRole,
+	}, nil
 }
 
 func writeJSON(w http.ResponseWriter, statusCode int, body any) {

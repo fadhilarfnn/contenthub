@@ -21,10 +21,17 @@ var (
 	ErrNotFound      = errors.New("Naskah konten tidak ditemukan")
 	ErrInvalidInput  = errors.New("invalid input")
 	ErrConflict      = errors.New("Naskah ini sudah diubah orang lain")
+	ErrAssetConflict = errors.New("File Google Drive ini sudah ditautkan ke naskah konten lain.")
 	uuidPattern      = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 	allowedTypes     = map[string]bool{"education": true, "general": true, "viral": true}
 	allowedPlatforms = map[string]bool{"tiktok": true, "youtube_shorts": true, "instagram_reels": true}
-	allowedStatuses  = map[string]bool{
+	allowedAssetRoles = map[string]bool{
+		"script_md":      true,
+		"raw_video":      true,
+		"final_vertical": true,
+		"thumbnail":      true,
+	}
+	allowedStatuses = map[string]bool{
 		"idea":              true,
 		"drafting_dsl":      true,
 		"validation_passed": true,
@@ -47,6 +54,35 @@ type Store interface {
 	UpdateContent(ctx context.Context, id string, input UpdateContentInput) (MasterContent, error)
 	SaveValidationRun(ctx context.Context, contentID string, input SaveValidationInput, expectedVersion int) (ValidationRunResult, error)
 	ListValidationRuns(ctx context.Context, contentID string) ([]ValidationRunResult, error)
+	ListContentAssets(ctx context.Context, contentID string) ([]DriveAsset, error)
+	LinkContentAsset(ctx context.Context, contentID string, input LinkDriveAssetInput, expectedVersion int) (LinkedDriveAssetResponse, error)
+}
+
+type DriveAsset struct {
+	ID              string    `json:"id"`
+	MasterContentID string    `json:"master_content_id"`
+	DriveFileID     string    `json:"drive_file_id"`
+	FileName        string    `json:"file_name"`
+	AssetRole       string    `json:"asset_role"`
+	MimeType        string    `json:"mime_type"`
+	FileSizeBytes   *int64    `json:"file_size_bytes"`
+	ThumbnailURL    *string   `json:"thumbnail_url"`
+	LastSyncedAt    time.Time `json:"last_synced_at"`
+}
+
+type LinkedDriveAssetResponse struct {
+	DriveAsset
+	ContentVersion int `json:"content_version"`
+}
+
+type LinkDriveAssetInput struct {
+	DriveFileID   string
+	FileName      string
+	AssetRole     string
+	MimeType      string
+	FileSizeBytes *int64
+	ThumbnailURL  *string
+	ChecksumMD5   *string
 }
 
 type Series struct {
@@ -205,6 +241,17 @@ func ValidateVersionNumber(version int) error {
 		return fmtInvalidInput("version wajib berupa bilangan bulat >= 1")
 	}
 	return nil
+}
+
+func ValidateAssetRole(raw string) (string, error) {
+	normalized := strings.ToLower(strings.TrimSpace(raw))
+	if normalized == "" {
+		return "raw_video", nil
+	}
+	if !allowedAssetRoles[normalized] {
+		return "", fmtInvalidInput("asset_role harus script_md, raw_video, final_vertical, atau thumbnail")
+	}
+	return normalized, nil
 }
 
 func fmtInvalidInput(msg string) error {

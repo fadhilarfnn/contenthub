@@ -702,6 +702,177 @@ func (r *Repository) ListValidationRuns(ctx context.Context, contentID string) (
 	return runs, nil
 }
 
+func (r *Repository) ListContentAssets(ctx context.Context, contentID string) ([]DriveAsset, error) {
+	if _, err := r.GetContent(ctx, contentID); err != nil {
+		return nil, err
+	}
+
+	pool, err := r.provider.GetReadyPool(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	const query = `
+		SELECT
+			id::text,
+			master_content_id::text,
+			drive_file_id,
+			file_name,
+			asset_role,
+			mime_type,
+			file_size_bytes,
+			thumbnail_url,
+			last_synced_at
+		FROM drive_assets
+		WHERE master_content_id = $1::uuid
+		ORDER BY last_synced_at DESC
+	`
+	rows, err := pool.Query(ctx, query, strings.TrimSpace(contentID))
+	if err != nil {
+		return nil, fmt.Errorf("library.ListContentAssets: %w", err)
+	}
+	defer rows.Close()
+
+	assets := make([]DriveAsset, 0)
+	for rows.Next() {
+		var item DriveAsset
+		if err := rows.Scan(
+			&item.ID,
+			&item.MasterContentID,
+			&item.DriveFileID,
+			&item.FileName,
+			&item.AssetRole,
+			&item.MimeType,
+			&item.FileSizeBytes,
+			&item.ThumbnailURL,
+			&item.LastSyncedAt,
+		); err != nil {
+			return nil, fmt.Errorf("library.ListContentAssets.Scan: %w", err)
+		}
+		assets = append(assets, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("library.ListContentAssets.Rows: %w", err)
+	}
+	return assets, nil
+}
+
+func (r *Repository) LinkContentAsset(
+	ctx context.Context,
+	contentID string,
+	input LinkDriveAssetInput,
+	expectedVersion int,
+) (LinkedDriveAssetResponse, error) {
+	if !IsValidUUID(contentID) {
+		return LinkedDriveAssetResponse{}, fmt.Errorf("%w: id konten tidak valid", ErrInvalidInput)
+	}
+	if err := ValidateVersionNumber(expectedVersion); err != nil {
+		return LinkedDriveAssetResponse{}, err
+	}
+	role, err := ValidateAssetRole(input.AssetRole)
+	if err != nil {
+		return LinkedDriveAssetResponse{}, err
+	}
+	if strings.TrimSpace(input.DriveFileID) == "" || strings.TrimSpace(input.FileName) == "" {
+		return LinkedDriveAssetResponse{}, fmt.Errorf("%w: metadata file Google Drive tidak lengkap", ErrInvalidInput)
+	}
+
+	if _, err := r.GetContent(ctx, contentID); err != nil {
+		return LinkedDriveAssetResponse{}, err
+	}
+
+	pool, err := r.provider.GetReadyPool(ctx)
+	if err != nil {
+		return LinkedDriveAssetResponse{}, err
+	}
+
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return LinkedDriveAssetResponse{}, fmt.Errorf("library.LinkContentAsset.Begin: %w", err)
+	}
+	defer func() {
+		_ = tx.Rollback(ctx)
+	}()
+
+	const updateVersionQuery = `
+		UPDATE master_contents
+		SET version = version + 1,
+		    updated_at = NOW()
+		WHERE id = $1::uuid
+		  AND version = $2::integer
+		RETURNING version
+	`
+	var newVersion int
+	if err := tx.QueryRow(ctx, updateVersionQuery, strings.TrimSpace(contentID), expectedVersion).
+		Scan(&newVersion); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return LinkedDriveAssetResponse{}, ErrConflict
+		}
+		return LinkedDriveAssetResponse{}, fmt.Errorf("library.LinkContentAsset.UpdateVersion: %w", err)
+	}
+
+	mimeType := strings.TrimSpace(input.MimeType)
+	if mimeType == "" {
+		mimeType = "application/octet-stream"
+	}
+
+	const upsertAssetQuery = `
+		INSERT INTO drive_assets (
+			master_content_id, drive_file_id, file_name, asset_role,
+			mime_type, file_size_bytes, thumbnail_url, checksum_md5, last_synced_at
+		)
+		VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, $8, NOW())
+		ON CONFLICT (drive_file_id) DO UPDATE
+		SET file_name = EXCLUDED.file_name,
+		    asset_role = EXCLUDED.asset_role,
+		    mime_type = EXCLUDED.mime_type,
+		    file_size_bytes = EXCLUDED.file_size_bytes,
+		    thumbnail_url = EXCLUDED.thumbnail_url,
+		    checksum_md5 = EXCLUDED.checksum_md5,
+		    last_synced_at = NOW()
+		WHERE drive_assets.master_content_id = $1::uuid
+		RETURNING id::text, master_content_id::text, drive_file_id, file_name,
+		          asset_role, mime_type, file_size_bytes, thumbnail_url, last_synced_at
+	`
+	var asset DriveAsset
+	if err := tx.QueryRow(
+		ctx,
+		upsertAssetQuery,
+		strings.TrimSpace(contentID),
+		strings.TrimSpace(input.DriveFileID),
+		strings.TrimSpace(input.FileName),
+		role,
+		mimeType,
+		input.FileSizeBytes,
+		input.ThumbnailURL,
+		input.ChecksumMD5,
+	).Scan(
+		&asset.ID,
+		&asset.MasterContentID,
+		&asset.DriveFileID,
+		&asset.FileName,
+		&asset.AssetRole,
+		&asset.MimeType,
+		&asset.FileSizeBytes,
+		&asset.ThumbnailURL,
+		&asset.LastSyncedAt,
+	); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return LinkedDriveAssetResponse{}, ErrAssetConflict
+		}
+		return LinkedDriveAssetResponse{}, fmt.Errorf("library.LinkContentAsset.Upsert: %w", err)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return LinkedDriveAssetResponse{}, fmt.Errorf("library.LinkContentAsset.Commit: %w", err)
+	}
+
+	return LinkedDriveAssetResponse{
+		DriveAsset:     asset,
+		ContentVersion: newVersion,
+	}, nil
+}
+
 func scanMasterContent(scanner SQLRow) (MasterContent, error) {
 	var item MasterContent
 	err := scanner.Scan(
