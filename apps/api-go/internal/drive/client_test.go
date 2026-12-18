@@ -227,6 +227,26 @@ func TestDriveClientServiceAccountJWTAndReadOnlyAPI(t *testing.T) {
 				"parents":      []string{allowedFolderID},
 				"trashed":      false,
 			})
+		case "pdf_in_folder":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":           "pdf_in_folder",
+				"name":         "script-notes.pdf",
+				"size":         "4096",
+				"mimeType":     "application/pdf",
+				"modifiedTime": "2026-12-18T08:00:00Z",
+				"parents":      []string{allowedFolderID},
+				"trashed":      false,
+			})
+		case "image_in_folder":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":           "image_in_folder",
+				"name":         "thumbnail.png",
+				"size":         "2048",
+				"mimeType":     "image/png",
+				"modifiedTime": "2026-12-18T08:00:00Z",
+				"parents":      []string{allowedFolderID},
+				"trashed":      false,
+			})
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -284,12 +304,18 @@ func TestDriveClientServiceAccountJWTAndReadOnlyAPI(t *testing.T) {
 		t.Fatalf("expected ErrDriveFileOutsideFolder, got %v", err)
 	}
 
-	// 4. Trashed / folder / missing / invalid ID must be rejected
+	// 4. Trashed / non-video / folder / missing / invalid ID must be rejected
 	if _, err := client.GetFileInFolder(ctx, "vid_trashed"); !errors.Is(err, drive.ErrDriveFileNotFound) {
 		t.Fatalf("expected ErrDriveFileNotFound for trashed file, got %v", err)
 	}
-	if _, err := client.GetFileInFolder(ctx, "subfolder_item"); !errors.Is(err, drive.ErrDriveInvalidFile) {
-		t.Fatalf("expected ErrDriveInvalidFile for folder mime type, got %v", err)
+	if _, err := client.GetFileInFolder(ctx, "subfolder_item"); !errors.Is(err, drive.ErrDriveNonVideoFile) {
+		t.Fatalf("expected ErrDriveNonVideoFile for folder mime type, got %v", err)
+	}
+	if _, err := client.GetFileInFolder(ctx, "pdf_in_folder"); !errors.Is(err, drive.ErrDriveNonVideoFile) {
+		t.Fatalf("expected ErrDriveNonVideoFile for PDF inside folder, got %v", err)
+	}
+	if _, err := client.GetFileInFolder(ctx, "image_in_folder"); !errors.Is(err, drive.ErrDriveNonVideoFile) {
+		t.Fatalf("expected ErrDriveNonVideoFile for PNG inside folder, got %v", err)
 	}
 	if _, err := client.GetFileInFolder(ctx, "missing_id"); !errors.Is(err, drive.ErrDriveFileNotFound) {
 		t.Fatalf("expected ErrDriveFileNotFound for 404, got %v", err)

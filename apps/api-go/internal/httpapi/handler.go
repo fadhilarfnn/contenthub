@@ -467,6 +467,13 @@ func (h *Handler) handleLinkContentAsset(w http.ResponseWriter, r *http.Request)
 		handleDriveError(w, err)
 		return
 	}
+	if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(meta.MimeType)), "video/") {
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"code":  "DRIVE_NON_VIDEO_FILE",
+			"error": "Hanya file bertipe video (video/*) yang dapat ditautkan.",
+		})
+		return
+	}
 
 	linked, err := h.repo.LinkContentAsset(r.Context(), content.ID, library.LinkDriveAssetInput{
 		DriveFileID:   meta.ID,
@@ -501,6 +508,11 @@ func handleDriveError(w http.ResponseWriter, err error) {
 		writeJSON(w, http.StatusNotFound, map[string]string{
 			"code":  "DRIVE_FILE_NOT_FOUND",
 			"error": drive.ErrDriveFileNotFound.Error(),
+		})
+	case errors.Is(err, drive.ErrDriveNonVideoFile):
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"code":  "DRIVE_NON_VIDEO_FILE",
+			"error": drive.ErrDriveNonVideoFile.Error(),
 		})
 	case errors.Is(err, drive.ErrDriveInvalidFile):
 		writeJSON(w, http.StatusBadRequest, map[string]string{

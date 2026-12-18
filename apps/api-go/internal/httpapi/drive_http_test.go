@@ -204,6 +204,19 @@ func TestDriveListFolderEnforcementAndOptimisticLocking(t *testing.T) {
 				}, nil
 			case "drive_vid_outside":
 				return drive.VerifiedFileMetadata{}, drive.ErrDriveFileOutsideFolder
+			case "drive_non_video_err":
+				return drive.VerifiedFileMetadata{}, drive.ErrDriveNonVideoFile
+			case "drive_pdf_metadata":
+				pdfSize := int64(4096)
+				return drive.VerifiedFileMetadata{
+					VideoFileMetadata: drive.VideoFileMetadata{
+						ID:           "drive_pdf_metadata",
+						Name:         "script-notes.pdf",
+						SizeBytes:    &pdfSize,
+						MimeType:     "application/pdf",
+						ModifiedTime: modTime,
+					},
+				}, nil
 			case "drive_vid_missing":
 				return drive.VerifiedFileMetadata{}, drive.ErrDriveFileNotFound
 			default:
@@ -282,6 +295,29 @@ func TestDriveListFolderEnforcementAndOptimisticLocking(t *testing.T) {
 	outsideRes.Body.Close()
 	if outsideRes.StatusCode != http.StatusForbidden || outsideBody["code"] != "DRIVE_FILE_OUTSIDE_FOLDER" {
 		t.Fatalf("expected 403 DRIVE_FILE_OUTSIDE_FOLDER, got status=%d body=%+v", outsideRes.StatusCode, outsideBody)
+	}
+
+	// 3b. Reject non-video files (both ErrDriveNonVideoFile and defensive MIME guard)
+	for _, nonVideoID := range []string{"drive_non_video_err", "drive_pdf_metadata"} {
+		nvRes := doReq(http.MethodPost, "/api/v1/contents/"+content1.ID+"/assets", map[string]any{
+			"drive_file_id": nonVideoID,
+			"version":       content1.Version,
+		})
+		var nvBody map[string]string
+		_ = json.NewDecoder(nvRes.Body).Decode(&nvBody)
+		nvRes.Body.Close()
+		if nvRes.StatusCode != http.StatusBadRequest || nvBody["code"] != "DRIVE_NON_VIDEO_FILE" {
+			t.Fatalf("expected 400 DRIVE_NON_VIDEO_FILE for %s, got status=%d body=%+v", nonVideoID, nvRes.StatusCode, nvBody)
+		}
+	}
+
+	// Verify content1 version is still 1 and has 0 linked assets after rejected attempts
+	c1CheckRes := doReq(http.MethodGet, "/api/v1/contents/"+content1.ID, nil)
+	var c1Check library.MasterContent
+	_ = json.NewDecoder(c1CheckRes.Body).Decode(&c1Check)
+	c1CheckRes.Body.Close()
+	if c1Check.Version != 1 {
+		t.Fatalf("expected version to stay 1 after rejected links, got %d", c1Check.Version)
 	}
 
 	// Reject unknown fields (client cannot spoof file_name or mime_type)

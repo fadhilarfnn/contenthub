@@ -403,7 +403,7 @@ paths:
     post:
       tags: [Library]
       operationId: linkContentDriveAsset
-      summary: Tautkan satu file Google Drive ke naskah konten pada tabel drive_assets setelah server memverifikasi file berada di folder GOOGLE_DRIVE_FOLDER_ID dengan optimistic locking berbasis version
+      summary: Tautkan satu file video (video/*) Google Drive ke naskah konten pada tabel drive_assets setelah server memverifikasi file berada di folder GOOGLE_DRIVE_FOLDER_ID dengan optimistic locking berbasis version
       security:
         - SessionCookie: []
         - CsrfTokenHeader: []
@@ -417,13 +417,13 @@ paths:
               $ref: '#/components/schemas/LinkDriveAssetRequest'
       responses:
         '201':
-          description: File Drive terverifikasi dan ditautkan ke naskah dengan version dinaikkan secara atomik
+          description: File video Drive terverifikasi dan ditautkan ke naskah dengan version dinaikkan secara atomik
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/LinkedDriveAssetResponse'
         '400':
-          description: Input permintaan, UUID, version, atau format ID file Drive tidak valid
+          description: Input permintaan, UUID, version, format ID file Drive tidak valid, atau file bukan bertipe video/* (DRIVE_NON_VIDEO_FILE)
           content:
             application/json:
               schema:

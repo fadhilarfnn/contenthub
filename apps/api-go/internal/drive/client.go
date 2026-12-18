@@ -46,6 +46,7 @@ var (
 	ErrDriveFileOutsideFolder = errors.New("File Google Drive tidak berada di folder yang diizinkan.")
 	ErrDriveFileNotFound      = errors.New("File Google Drive tidak ditemukan.")
 	ErrDriveInvalidFile       = errors.New("ID atau tipe file Google Drive tidak valid.")
+	ErrDriveNonVideoFile      = errors.New("Hanya file bertipe video (video/*) yang dapat ditautkan.")
 	ErrDriveUnavailable       = errors.New("Layanan Google Drive API tidak dapat dijangkau saat ini.")
 
 	validDriveIDPattern = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,128}$`)
@@ -276,8 +277,9 @@ func (c *Client) GetFileInFolder(ctx context.Context, fileID string) (VerifiedFi
 		return VerifiedFileMetadata{}, ErrDriveFileOutsideFolder
 	}
 
-	if strings.EqualFold(strings.TrimSpace(fileResp.MimeType), googleFolderMime) {
-		return VerifiedFileMetadata{}, ErrDriveInvalidFile
+	normalizedMime := strings.ToLower(strings.TrimSpace(fileResp.MimeType))
+	if strings.EqualFold(normalizedMime, googleFolderMime) || !strings.HasPrefix(normalizedMime, "video/") {
+		return VerifiedFileMetadata{}, ErrDriveNonVideoFile
 	}
 
 	return mapDriveAPIFile(fileResp)
