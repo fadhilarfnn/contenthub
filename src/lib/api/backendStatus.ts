@@ -19,6 +19,7 @@ export interface BackendFailureInfo {
   title: string;
   message: string;
   details?: string;
+  serverCode?: string;
 }
 
 export class LibraryApiError extends Error {
@@ -26,6 +27,7 @@ export class LibraryApiError extends Error {
   readonly code: BackendErrorCode;
   readonly title: string;
   readonly details?: string;
+  readonly serverCode?: string;
 
   constructor(info: BackendFailureInfo) {
     super(info.message);
@@ -34,6 +36,7 @@ export class LibraryApiError extends Error {
     this.code = info.code;
     this.title = info.title;
     this.details = info.details;
+    this.serverCode = info.serverCode;
   }
 }
 
@@ -59,6 +62,23 @@ export function classifyHttpFailure(
         serverError ||
         'Server Express aktif, tetapi koneksi ke PostgreSQL online gagal. Pastikan variabel lingkungan DATABASE_URL sudah diatur dan server PostgreSQL dapat diakses.',
       details: serverDetails,
+      serverCode,
+    };
+  }
+
+  if (serverCode === 'DRIVE_NOT_CONFIGURED' || serverCode === 'DRIVE_UNAVAILABLE') {
+    return {
+      code: 'HTTP_ERROR',
+      status,
+      title:
+        serverCode === 'DRIVE_NOT_CONFIGURED'
+          ? 'Integrasi Google Drive belum dikonfigurasi'
+          : 'Layanan Google Drive sementara tidak dapat dijangkau',
+      message:
+        serverCode === 'DRIVE_NOT_CONFIGURED'
+          ? 'Integrasi Google Drive belum dikonfigurasi atau file kunci belum dapat dibaca di server.'
+          : 'Layanan Google Drive API tidak dapat dijangkau saat ini.',
+      serverCode,
     };
   }
 
@@ -77,6 +97,7 @@ export function classifyHttpFailure(
         serverError ||
         'Server backend Express tidak merespons. Halaman web tetap dapat dibuka, tetapi data Pustaka Konten (Series & Naskah di PostgreSQL) sementara tidak tersedia.',
       details: serverDetails,
+      serverCode: serverCode || undefined,
     };
   }
 
@@ -84,9 +105,13 @@ export function classifyHttpFailure(
     return {
       code: 'HTTP_ERROR',
       status: 409,
-      title: 'Konflik versi naskah',
+      title:
+        serverCode === 'ASSET_ALREADY_LINKED'
+          ? 'File Drive sudah tertaut ke naskah lain'
+          : 'Konflik versi naskah',
       message: serverError || 'Naskah ini sudah diubah orang lain',
       details: serverDetails,
+      serverCode: serverCode || undefined,
     };
   }
 
@@ -96,6 +121,7 @@ export function classifyHttpFailure(
     title: `Permintaan ke server gagal (HTTP ${status})`,
     message: serverError || `Server mengembalikan status HTTP ${status}.`,
     details: serverDetails,
+    serverCode: serverCode || undefined,
   };
 }
 
@@ -155,4 +181,53 @@ export function isBackendOutageError(err: unknown): boolean {
     err.code === 'TIMEOUT' ||
     err.code === 'NETWORK_ERROR'
   );
+}
+
+export function formatDriveAssetError(err: unknown, fallbackMessage: string): string {
+  if (err instanceof LibraryApiError) {
+    if (err.serverCode === 'DRIVE_NOT_CONFIGURED') {
+      return 'Integrasi Google Drive belum dikonfigurasi atau file kunci belum dapat dibaca di server. Fitur Pustaka Konten lain tetap dapat digunakan.';
+    }
+    if (err.serverCode === 'DRIVE_UNAVAILABLE') {
+      return 'Layanan Google Drive sementara tidak dapat dijangkau. Coba lagi beberapa saat lagi.';
+    }
+    if (err.serverCode === 'DRIVE_FILE_OUTSIDE_FOLDER' || err.status === 403) {
+      return 'File ini berada di luar folder Google Drive yang diizinkan dan tidak dapat ditautkan.';
+    }
+    if (err.serverCode === 'ASSET_ALREADY_LINKED') {
+      return 'File video ini sudah tertaut ke naskah lain.';
+    }
+    if (err.serverCode === 'VERSION_CONFLICT' || err.status === 409) {
+      return 'Naskah ini sudah diubah orang lain. Muat ulang naskah sebelum menautkan video.';
+    }
+    if (err.serverCode === 'DRIVE_NON_VIDEO_FILE') {
+      return 'Hanya file bertipe video (video/*) yang dapat ditautkan.';
+    }
+    if (err.serverCode === 'DRIVE_FILE_NOT_FOUND' || err.status === 404) {
+      return 'File video Google Drive tidak ditemukan atau sudah dihapus.';
+    }
+    if (err.message) {
+      return err.message;
+    }
+  }
+  return err instanceof Error && err.message ? err.message : fallbackMessage;
+}
+
+export function formatFileSizeBytes(bytes: number | null | undefined): string {
+  if (bytes === null || bytes === undefined || !Number.isFinite(bytes) || bytes < 0) {
+    return '—';
+  }
+  if (bytes < 1024) {
+    return `${bytes} B`;
+  }
+  const kb = bytes / 1024;
+  if (kb < 1024) {
+    return `${kb.toFixed(1)} KB`;
+  }
+  const mb = kb / 1024;
+  if (mb < 1024) {
+    return `${mb.toFixed(1)} MB`;
+  }
+  const gb = mb / 1024;
+  return `${gb.toFixed(2)} GB`;
 }

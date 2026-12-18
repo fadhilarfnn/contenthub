@@ -7,6 +7,10 @@
 
 import type {
   ContentSeries,
+  DriveAsset,
+  DriveAssetRole,
+  DriveFileMetadata,
+  LinkedDriveAssetResponse,
   MasterContent,
   ValidationRunResult,
 } from '../../../apps/web/src/lib/api/openapi.types';
@@ -18,7 +22,12 @@ import {
 } from './backendStatus';
 import { getCsrfToken, notifyUnauthorizedSession } from './authClient';
 
-export { LibraryApiError, isBackendOutageError } from './backendStatus';
+export {
+  LibraryApiError,
+  formatDriveAssetError,
+  formatFileSizeBytes,
+  isBackendOutageError,
+} from './backendStatus';
 export type { BackendErrorCode, BackendFailureInfo } from './backendStatus';
 
 const API_BASE =
@@ -172,4 +181,36 @@ export async function listContentValidations(id: string): Promise<ValidationRunR
     throw new LibraryApiError(classifyInvalidJsonResponse(200, JSON.stringify(payload)));
   }
   return payload.data;
+}
+
+export async function listContentAssets(id: string): Promise<DriveAsset[]> {
+  const payload = await requestJson<{ data?: DriveAsset[] }>(
+    `/contents/${encodeURIComponent(id)}/assets`
+  );
+  if (!Array.isArray(payload.data)) {
+    throw new LibraryApiError(classifyInvalidJsonResponse(200, JSON.stringify(payload)));
+  }
+  return payload.data;
+}
+
+export async function listDriveVideoFiles(): Promise<DriveFileMetadata[]> {
+  const payload = await requestJson<{ data?: DriveFileMetadata[] }>('/drive/files');
+  if (!Array.isArray(payload.data)) {
+    throw new LibraryApiError(classifyInvalidJsonResponse(200, JSON.stringify(payload)));
+  }
+  return payload.data;
+}
+
+export async function linkContentDriveAsset(
+  id: string,
+  input: {
+    drive_file_id: string;
+    version: number;
+    asset_role?: DriveAssetRole;
+  }
+): Promise<LinkedDriveAssetResponse> {
+  return requestJson<LinkedDriveAssetResponse>(`/contents/${encodeURIComponent(id)}/assets`, {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
 }

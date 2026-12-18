@@ -5,6 +5,8 @@ import {
   classifyHttpFailure,
   classifyInvalidJsonResponse,
   classifyNetworkException,
+  formatDriveAssetError,
+  formatFileSizeBytes,
   isBackendOutageError,
 } from './backendStatus';
 
@@ -74,4 +76,47 @@ test('classifies HTTP 409 conflict clearly without treating it as backend outage
   assert.equal(info.code, 'HTTP_ERROR');
   assert.equal(info.message, 'Naskah ini sudah diubah orang lain');
   assert.equal(isBackendOutageError(new LibraryApiError(info)), false);
+});
+
+test('classifies 503 DRIVE_NOT_CONFIGURED distinctly from API outage with clear Indonesian message', () => {
+  const info = classifyHttpFailure(
+    503,
+    { code: 'DRIVE_NOT_CONFIGURED', error: 'Drive env missing' },
+    '{"code":"DRIVE_NOT_CONFIGURED"}'
+  );
+  const err = new LibraryApiError(info);
+  assert.equal(info.code, 'HTTP_ERROR');
+  assert.equal(info.serverCode, 'DRIVE_NOT_CONFIGURED');
+  assert.equal(isBackendOutageError(err), false);
+  assert.match(formatDriveAssetError(err, 'fallback'), /belum dikonfigurasi/i);
+});
+
+test('formats Google Drive asset errors clearly in Indonesian', () => {
+  const outsideErr = new LibraryApiError(
+    classifyHttpFailure(403, { code: 'DRIVE_FILE_OUTSIDE_FOLDER', error: 'outside' }, '{}')
+  );
+  assert.match(formatDriveAssetError(outsideErr, 'fallback'), /di luar folder/i);
+
+  const versionErr = new LibraryApiError(
+    classifyHttpFailure(409, { code: 'VERSION_CONFLICT', error: 'conflict' }, '{}')
+  );
+  assert.match(formatDriveAssetError(versionErr, 'fallback'), /sudah diubah orang lain/i);
+
+  const linkedErr = new LibraryApiError(
+    classifyHttpFailure(409, { code: 'ASSET_ALREADY_LINKED', error: 'linked' }, '{}')
+  );
+  assert.match(formatDriveAssetError(linkedErr, 'fallback'), /tertaut ke naskah lain/i);
+
+  const nonVideoErr = new LibraryApiError(
+    classifyHttpFailure(400, { code: 'DRIVE_NON_VIDEO_FILE', error: 'non-video' }, '{}')
+  );
+  assert.match(formatDriveAssetError(nonVideoErr, 'fallback'), /video\/\*/i);
+});
+
+test('formatFileSizeBytes formats null, bytes, KB, MB, and GB cleanly', () => {
+  assert.equal(formatFileSizeBytes(null), '—');
+  assert.equal(formatFileSizeBytes(512), '512 B');
+  assert.equal(formatFileSizeBytes(2048), '2.0 KB');
+  assert.equal(formatFileSizeBytes(5 * 1024 * 1024), '5.0 MB');
+  assert.equal(formatFileSizeBytes(2 * 1024 * 1024 * 1024), '2.00 GB');
 });
