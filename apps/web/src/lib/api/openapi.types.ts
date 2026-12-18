@@ -86,16 +86,36 @@ export interface MasterContent {
   updated_at: string;
 }
 
+export type DriveAssetRole = 'script_md' | 'raw_video' | 'final_vertical' | 'thumbnail';
+
+export interface DriveFileMetadata {
+  id: string;
+  name: string;
+  size_bytes: number | null;
+  mime_type: string;
+  modified_time: string;
+}
+
+export interface LinkDriveAssetRequest {
+  drive_file_id: string;
+  version: number;
+  asset_role?: DriveAssetRole;
+}
+
 export interface DriveAsset {
   id: string;
   master_content_id: string;
   drive_file_id: string;
   file_name: string;
-  asset_role: 'script_md' | 'raw_video' | 'final_vertical' | 'thumbnail';
+  asset_role: DriveAssetRole;
   mime_type: string;
-  file_size_bytes?: number;
+  file_size_bytes?: number | null;
   thumbnail_url: string | null;
   last_synced_at: string;
+}
+
+export interface LinkedDriveAssetResponse extends DriveAsset {
+  content_version: number;
 }
 
 export interface ParseDiagnostic {

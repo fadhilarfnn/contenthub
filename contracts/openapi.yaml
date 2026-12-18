@@ -347,6 +347,39 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
 
+  /drive/files:
+    get:
+      tags: [Library]
+      operationId: listDriveVideoFiles
+      summary: Ambil daftar metadata video di folder GOOGLE_DRIVE_FOLDER_ID secara read-only (drive.readonly) tanpa mengunduh video
+      security:
+        - SessionCookie: []
+      responses:
+        '200':
+          description: Daftar metadata video di folder Google Drive yang diizinkan
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/DriveFileMetadata'
+        '401':
+          description: Pengguna belum terautentikasi
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: Konfigurasi Google Drive (GOOGLE_APPLICATION_CREDENTIALS, GOOGLE_DRIVE_FOLDER_ID) belum lengkap/kunci tidak terbaca (fail closed) atau Drive API tidak terjangkau
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
   /contents/{id}/assets:
     get:
       tags: [Library]
@@ -367,6 +400,64 @@ paths:
                     type: array
                     items:
                       $ref: '#/components/schemas/DriveAsset'
+    post:
+      tags: [Library]
+      operationId: linkContentDriveAsset
+      summary: Tautkan satu file Google Drive ke naskah konten pada tabel drive_assets setelah server memverifikasi file berada di folder GOOGLE_DRIVE_FOLDER_ID dengan optimistic locking berbasis version
+      security:
+        - SessionCookie: []
+        - CsrfTokenHeader: []
+      parameters:
+        - $ref: '#/components/parameters/ResourceIdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LinkDriveAssetRequest'
+      responses:
+        '201':
+          description: File Drive terverifikasi dan ditautkan ke naskah dengan version dinaikkan secara atomik
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LinkedDriveAssetResponse'
+        '400':
+          description: Input permintaan, UUID, version, atau format ID file Drive tidak valid
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Pengguna belum terautentikasi
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: Validasi CSRF gagal atau file Google Drive berada di luar folder GOOGLE_DRIVE_FOLDER_ID (DRIVE_FILE_OUTSIDE_FOLDER)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Naskah konten atau file Google Drive tidak ditemukan
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: Konflik versi optimistic locking (VERSION_CONFLICT) atau file Drive sudah tertaut ke naskah lain (ASSET_ALREADY_LINKED)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: Konfigurasi Google Drive/kunci tidak terbaca (DRIVE_NOT_CONFIGURED), Drive API tidak terjangkau (DRIVE_UNAVAILABLE), atau PostgreSQL tidak terjangkau (DATABASE_UNAVAILABLE)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
 
   /drive/sync:
     post:
@@ -769,6 +860,24 @@ components:
         script_dsl: { type: string }
         status: { $ref: '#/components/schemas/ContentStatus' }
 
+    DriveFileMetadata:
+      type: object
+      required: [id, name, size_bytes, mime_type, modified_time]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        size_bytes: { type: [integer, 'null'] }
+        mime_type: { type: string }
+        modified_time: { type: string, format: date-time }
+
+    LinkDriveAssetRequest:
+      type: object
+      required: [drive_file_id, version]
+      properties:
+        drive_file_id: { type: string, minLength: 1, maxLength: 128 }
+        version: { type: integer, minimum: 1 }
+        asset_role: { type: string, enum: [script_md, raw_video, final_vertical, thumbnail], default: raw_video }
+
     DriveAsset:
       type: object
       required: [id, master_content_id, drive_file_id, file_name, asset_role, mime_type, last_synced_at]
@@ -779,9 +888,17 @@ components:
         file_name: { type: string }
         asset_role: { type: string, enum: [script_md, raw_video, final_vertical, thumbnail] }
         mime_type: { type: string }
-        file_size_bytes: { type: integer }
+        file_size_bytes: { type: [integer, 'null'] }
         thumbnail_url: { type: [string, 'null'] }
         last_synced_at: { type: string, format: date-time }
+
+    LinkedDriveAssetResponse:
+      allOf:
+        - $ref: '#/components/schemas/DriveAsset'
+        - type: object
+          required: [content_version]
+          properties:
+            content_version: { type: integer, minimum: 1 }
 
     ParseDiagnostic:
       type: object
