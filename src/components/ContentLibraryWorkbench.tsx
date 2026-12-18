@@ -21,6 +21,7 @@ import type {
   ValidationRunResult,
 } from '../../apps/web/src/lib/api/openapi.types';
 import { DSL_SCRIPT_PRESETS } from '../data/foundationCatalog';
+import { DriveAssetsSection } from './DriveAssetsSection';
 import {
   LibraryApiError,
   createContent,
@@ -1013,6 +1014,21 @@ export const ContentLibraryWorkbench: React.FC<ContentLibraryWorkbenchProps> = (
             )}
           </div>
         </section>
+      )}
+
+      {selectedContent && (
+        <DriveAssetsSection
+          contentId={selectedContent.id}
+          contentVersion={selectedContent.version}
+          onVersionUpdated={(contentId, nextVersion) => {
+            setContents((prev) =>
+              prev.map((item) =>
+                item.id === contentId ? { ...item, version: nextVersion } : item
+              )
+            );
+          }}
+          onReloadContent={() => loadLibrary(selectedContent.id)}
+        />
       )}
     </div>
   );
