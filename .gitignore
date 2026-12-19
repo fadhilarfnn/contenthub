@@ -11,4 +11,5 @@ __pycache__/
 .playwright-cli/
 target/
 apps/api-go/bin/
-
+*.zip
+.vscode/
