@@ -18,11 +18,14 @@ import (
 	"math"
 	"net/http"
 	"strings"
+	"time"
+	"unicode/utf8"
 
 	"github.com/contenthub/monorepo/apps/api-go/internal/auth"
 	"github.com/contenthub/monorepo/apps/api-go/internal/db"
 	"github.com/contenthub/monorepo/apps/api-go/internal/drive"
 	"github.com/contenthub/monorepo/apps/api-go/internal/dsl"
+	"github.com/contenthub/monorepo/apps/api-go/internal/instagram"
 	"github.com/contenthub/monorepo/apps/api-go/internal/library"
 )
 
@@ -39,6 +42,7 @@ type Handler struct {
 	validator ScriptValidator
 	auth      *auth.Controller
 	drive     drive.Service
+	instagram instagram.Publisher
 }
 
 func NewRouter(
@@ -47,17 +51,31 @@ func NewRouter(
 	authCtrl *auth.Controller,
 	driveClient drive.Service,
 ) http.Handler {
+	return NewRouterWithInstagram(repo, validator, authCtrl, driveClient, nil)
+}
+
+func NewRouterWithInstagram(
+	repo library.Store,
+	validator ScriptValidator,
+	authCtrl *auth.Controller,
+	driveClient drive.Service,
+	igClient instagram.Publisher,
+) http.Handler {
 	if authCtrl == nil {
 		authCtrl = auth.NewController(auth.Options{})
 	}
 	if driveClient == nil {
 		driveClient = drive.NewClient(drive.Options{Getenv: func(string) string { return "" }})
 	}
+	if igClient == nil {
+		igClient = instagram.NewClient(instagram.Options{Getenv: func(string) string { return "" }})
+	}
 	h := &Handler{
 		repo:      repo,
 		validator: validator,
 		auth:      authCtrl,
 		drive:     driveClient,
+		instagram: igClient,
 	}
 
 	rootMux := http.NewServeMux()
@@ -87,6 +105,8 @@ func NewRouter(
 	v1Mux.HandleFunc("GET /api/v1/contents/{id}/validations", h.handleListValidations)
 	v1Mux.HandleFunc("GET /api/v1/contents/{id}/assets", h.handleListContentAssets)
 	v1Mux.HandleFunc("POST /api/v1/contents/{id}/assets", h.handleLinkContentAsset)
+	v1Mux.HandleFunc("POST /api/v1/contents/{id}/publications", h.handleCreatePublication)
+	v1Mux.HandleFunc("GET /api/v1/publications/{id}", h.handleGetPublication)
 	v1Mux.HandleFunc("GET /api/v1/drive/files", h.handleListDriveFiles)
 	v1Mux.HandleFunc("/api/v1/", h.handleAPINotFound)
 	v1Protected := authCtrl.RequireSession(authCtrl.RequireCSRF(v1Mux))
@@ -122,7 +142,7 @@ func (h *Handler) handleHealth(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
 			"service":   "contenthub-api-go",
-			"version":   "1.3.0",
+			"version":   "1.4.0",
 			"status":    "degraded",
 			"database":  "unreachable",
 			"validator": "rust-cli",
@@ -134,7 +154,7 @@ func (h *Handler) handleHealth(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]string{
 		"service":   "contenthub-api-go",
-		"version":   "1.3.0",
+		"version":   "1.4.0",
 		"status":    "ok",
 		"database":  "ok",
 		"validator": "rust-cli",
@@ -508,6 +528,170 @@ func (h *Handler) handleLinkContentAsset(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusCreated, linked)
 }
 
+func (h *Handler) handleCreatePublication(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if !library.IsValidUUID(id) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"error": "id konten tidak valid",
+		})
+		return
+	}
+
+	obj, err := readStrictJSONObject(w, r, false)
+	if err != nil {
+		handleBodyDecodeError(w, err)
+		return
+	}
+
+	reqInput, err := parseCreatePublicationRequest(obj)
+	if err != nil {
+		handleRouteError(w, err, "Gagal memvalidasi permintaan publikasi")
+		return
+	}
+
+	// Fail closed secara sinkron jika akun uji Instagram belum dikonfigurasi.
+	if err := h.instagram.EnsureConfigured(); err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+			"code":  "INSTAGRAM_NOT_CONFIGURED",
+			"error": instagram.ErrNotConfigured.Error(),
+		})
+		return
+	}
+
+	queued, err := h.repo.CreatePublication(r.Context(), id, reqInput)
+	if err != nil {
+		handleRouteError(w, err, "Gagal membuat antrean publikasi Instagram")
+		return
+	}
+
+	go h.runInstagramPublication(queued, reqInput.Caption)
+
+	writeJSON(w, http.StatusAccepted, queued.Publication)
+}
+
+func (h *Handler) handleGetPublication(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if !library.IsValidUUID(id) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"error": "id publikasi tidak valid",
+		})
+		return
+	}
+
+	pub, err := h.repo.GetPublication(r.Context(), id)
+	if err != nil {
+		handleRouteError(w, err, "Gagal memuat status publikasi")
+		return
+	}
+	writeJSON(w, http.StatusOK, pub)
+}
+
+func (h *Handler) runInstagramPublication(queued library.QueuedPublicationContext, caption string) {
+	pubID := queued.Publication.ID
+	bgCtx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+
+	updateStatus := func(input library.UpdatePublicationStatusInput) {
+		updCtx, updCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer updCancel()
+		if err := h.repo.UpdatePublicationStatus(updCtx, pubID, input); err != nil {
+			log.Printf("[contenthub-api] gagal memperbarui status publikasi id=%s: %s", pubID, db.SanitizeDBErrorDetails(err))
+		}
+	}
+
+	failPub := func(code string, message string, containerID string) {
+		var containerPtr *string
+		if strings.TrimSpace(containerID) != "" {
+			c := strings.TrimSpace(containerID)
+			containerPtr = &c
+		}
+		codeCopy := code
+		msgCopy := message
+		updateStatus(library.UpdatePublicationStatusInput{
+			Status:       library.PublicationStatusFailed,
+			ContainerID:  containerPtr,
+			ErrorCode:    &codeCopy,
+			ErrorMessage: &msgCopy,
+		})
+	}
+
+	updateStatus(library.UpdatePublicationStatusInput{
+		Status: library.PublicationStatusProcessing,
+	})
+
+	stream, sizeBytes, err := h.drive.OpenFileMedia(bgCtx, queued.DriveFileID)
+	if err != nil {
+		code := "DRIVE_DOWNLOAD_FAILED"
+		msg := "Gagal mengunduh stream video dari Google Drive."
+		switch {
+		case errors.Is(err, drive.ErrDriveNotConfigured):
+			code = "DRIVE_NOT_CONFIGURED"
+			msg = drive.ErrDriveNotConfigured.Error()
+		case errors.Is(err, drive.ErrDriveFileOutsideFolder):
+			code = "DRIVE_FILE_OUTSIDE_FOLDER"
+			msg = drive.ErrDriveFileOutsideFolder.Error()
+		case errors.Is(err, drive.ErrDriveFileNotFound):
+			code = "DRIVE_FILE_NOT_FOUND"
+			msg = drive.ErrDriveFileNotFound.Error()
+		case errors.Is(err, drive.ErrDriveNonVideoFile):
+			code = "DRIVE_NON_VIDEO_FILE"
+			msg = drive.ErrDriveNonVideoFile.Error()
+		}
+		failPub(code, msg, "")
+		return
+	}
+	defer stream.Close()
+
+	if sizeBytes <= 0 && queued.FileSizeBytes != nil && *queued.FileSizeBytes > 0 {
+		sizeBytes = *queued.FileSizeBytes
+	}
+	if sizeBytes <= 0 {
+		failPub("INVALID_FILE_SIZE", "Ukuran file video tidak diketahui sehingga tidak dapat diunggah ke Instagram.", "")
+		return
+	}
+
+	res, err := h.instagram.PublishReel(
+		bgCtx,
+		instagram.PublishReelInput{
+			VideoStream: stream,
+			FileSize:    sizeBytes,
+			Caption:     caption,
+		},
+		func(containerID string) {
+			c := containerID
+			updateStatus(library.UpdatePublicationStatusInput{
+				Status:      library.PublicationStatusProcessing,
+				ContainerID: &c,
+			})
+		},
+	)
+	if err != nil {
+		if errors.Is(err, instagram.ErrNotConfigured) {
+			failPub("INSTAGRAM_NOT_CONFIGURED", instagram.ErrNotConfigured.Error(), res.ContainerID)
+			return
+		}
+		var pubErr *instagram.PublishError
+		if errors.As(err, &pubErr) {
+			containerID := pubErr.ContainerID
+			if containerID == "" {
+				containerID = res.ContainerID
+			}
+			failPub(pubErr.Code, pubErr.Message, containerID)
+			return
+		}
+		failPub("INSTAGRAM_PUBLISH_FAILED", "Publikasi ke Instagram Reels gagal.", res.ContainerID)
+		return
+	}
+
+	containerCopy := res.ContainerID
+	mediaCopy := res.MediaID
+	updateStatus(library.UpdatePublicationStatusInput{
+		Status:      library.PublicationStatusPublished,
+		ContainerID: &containerCopy,
+		MediaID:     &mediaCopy,
+	})
+}
+
 func handleDriveError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, drive.ErrDriveNotConfigured):
@@ -568,6 +752,31 @@ func handleRouteError(w http.ResponseWriter, err error, fallbackMessage string) 
 	case errors.Is(err, library.ErrNotFound):
 		writeJSON(w, http.StatusNotFound, map[string]string{
 			"error": "Naskah konten tidak ditemukan",
+		})
+	case errors.Is(err, library.ErrPublicationNotFound):
+		writeJSON(w, http.StatusNotFound, map[string]string{
+			"code":  "PUBLICATION_NOT_FOUND",
+			"error": library.ErrPublicationNotFound.Error(),
+		})
+	case errors.Is(err, library.ErrAssetNotFound):
+		writeJSON(w, http.StatusNotFound, map[string]string{
+			"code":  "ASSET_NOT_FOUND",
+			"error": library.ErrAssetNotFound.Error(),
+		})
+	case errors.Is(err, library.ErrAssetNotVideo):
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"code":  "INVALID_ASSET_TYPE",
+			"error": library.ErrAssetNotVideo.Error(),
+		})
+	case errors.Is(err, library.ErrContentNotReadyToPublish):
+		writeJSON(w, http.StatusConflict, map[string]string{
+			"code":  "CONTENT_NOT_READY_TO_PUBLISH",
+			"error": library.ErrContentNotReadyToPublish.Error(),
+		})
+	case errors.Is(err, library.ErrPublicationActiveConflict):
+		writeJSON(w, http.StatusConflict, map[string]string{
+			"code":  "PUBLICATION_ALREADY_ACTIVE",
+			"error": library.ErrPublicationActiveConflict.Error(),
 		})
 	case errors.Is(err, library.ErrConflict):
 		writeJSON(w, http.StatusConflict, map[string]string{
@@ -1055,6 +1264,51 @@ func parseLinkDriveAssetRequest(obj map[string]json.RawMessage) (linkDriveAssetR
 		DriveFileID: trimmedID,
 		Version:     version,
 		AssetRole:   assetRole,
+	}, nil
+}
+
+func parseCreatePublicationRequest(obj map[string]json.RawMessage) (library.CreatePublicationInput, error) {
+	if err := checkAllowedKeys(obj, map[string]bool{
+		"platform": true,
+		"asset_id": true,
+		"caption":  true,
+	}); err != nil {
+		return library.CreatePublicationInput{}, err
+	}
+
+	rawPlatform, hasPlatform := obj["platform"]
+	platformStr, ok := parseJSONString(rawPlatform)
+	if !hasPlatform || !ok {
+		return library.CreatePublicationInput{}, errors.Join(library.ErrInvalidInput, errors.New("platform harus instagram"))
+	}
+	platform, err := library.ValidatePublicationPlatform(platformStr)
+	if err != nil {
+		return library.CreatePublicationInput{}, err
+	}
+
+	rawAssetID, hasAssetID := obj["asset_id"]
+	assetIDStr, ok := parseJSONString(rawAssetID)
+	if !hasAssetID || !ok || !library.IsValidUUID(assetIDStr) {
+		return library.CreatePublicationInput{}, errors.Join(library.ErrInvalidInput, errors.New("asset_id harus berformat UUID yang valid"))
+	}
+
+	caption := ""
+	if rawCaption, exists := obj["caption"]; exists && !isJSONNull(rawCaption) {
+		captionStr, ok := parseJSONString(rawCaption)
+		if !ok {
+			return library.CreatePublicationInput{}, errors.Join(library.ErrInvalidInput, errors.New("caption harus berupa teks"))
+		}
+		trimmed := strings.TrimSpace(captionStr)
+		if utf8.RuneCountInString(trimmed) > 2200 {
+			return library.CreatePublicationInput{}, errors.Join(library.ErrInvalidInput, errors.New("caption maksimal 2200 karakter"))
+		}
+		caption = trimmed
+	}
+
+	return library.CreatePublicationInput{
+		Platform: platform,
+		AssetID:  strings.TrimSpace(assetIDStr),
+		Caption:  caption,
 	}, nil
 }
 

@@ -77,6 +77,7 @@ type inMemoryLibraryStore struct {
 	validations            map[string][]library.ValidationRunResult
 	assets                 map[string][]library.DriveAsset
 	assetByDriveID         map[string]string
+	publications           map[string]library.Publication
 	failWithDBUnavailable  bool
 	onBeforeSaveValidation func(contentID string, expectedVersion int)
 	onBeforeLinkAsset      func(contentID string, expectedVersion int)
@@ -89,6 +90,7 @@ func newInMemoryStore() *inMemoryLibraryStore {
 		validations:    make(map[string][]library.ValidationRunResult),
 		assets:         make(map[string][]library.DriveAsset),
 		assetByDriveID: make(map[string]string),
+		publications:   make(map[string]library.Publication),
 	}
 }
 
@@ -600,6 +602,122 @@ func (s *inMemoryLibraryStore) GetDashboardSummary(ctx context.Context, workspac
 	}
 
 	return summary, nil
+}
+
+func (s *inMemoryLibraryStore) CreatePublication(ctx context.Context, contentID string, input library.CreatePublicationInput) (library.QueuedPublicationContext, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.ensureAvailable(); err != nil {
+		return library.QueuedPublicationContext{}, err
+	}
+	if !library.IsValidUUID(contentID) {
+		return library.QueuedPublicationContext{}, errors.Join(library.ErrInvalidInput, errors.New("id konten tidak valid"))
+	}
+	if !library.IsValidUUID(input.AssetID) {
+		return library.QueuedPublicationContext{}, errors.Join(library.ErrInvalidInput, errors.New("asset_id harus berformat UUID yang valid"))
+	}
+	platform, err := library.ValidatePublicationPlatform(input.Platform)
+	if err != nil {
+		return library.QueuedPublicationContext{}, err
+	}
+
+	content, ok := s.contents[contentID]
+	if !ok {
+		return library.QueuedPublicationContext{}, library.ErrNotFound
+	}
+
+	hasActiveVal := content.LatestValidationPassed != nil
+	activePassed := hasActiveVal && *content.LatestValidationPassed
+	videoCount := 0
+	var targetAsset *library.DriveAsset
+	for _, a := range s.assets[contentID] {
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(a.MimeType)), "video/") {
+			videoCount++
+		}
+		if a.ID == input.AssetID {
+			copied := a
+			targetAsset = &copied
+		}
+	}
+
+	if library.DeriveContentProgressStatus(hasActiveVal, activePassed, videoCount) != library.StatusSiapUnggah {
+		return library.QueuedPublicationContext{}, library.ErrContentNotReadyToPublish
+	}
+	if targetAsset == nil {
+		return library.QueuedPublicationContext{}, library.ErrAssetNotFound
+	}
+	if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(targetAsset.MimeType)), "video/") {
+		return library.QueuedPublicationContext{}, library.ErrAssetNotVideo
+	}
+
+	for _, existing := range s.publications {
+		if existing.DriveAssetID == targetAsset.ID &&
+			existing.Platform == platform &&
+			(existing.Status == library.PublicationStatusQueued || existing.Status == library.PublicationStatusProcessing) {
+			return library.QueuedPublicationContext{}, library.ErrPublicationActiveConflict
+		}
+	}
+
+	now := time.Now().UTC()
+	pub := library.Publication{
+		ID:              s.nextUUID(),
+		MasterContentID: contentID,
+		DriveAssetID:    targetAsset.ID,
+		Platform:        platform,
+		Status:          library.PublicationStatusQueued,
+		CreatedAt:       now,
+		UpdatedAt:       now,
+	}
+	s.publications[pub.ID] = pub
+
+	return library.QueuedPublicationContext{
+		Publication:   pub,
+		DriveFileID:   targetAsset.DriveFileID,
+		FileSizeBytes: targetAsset.FileSizeBytes,
+		MimeType:      targetAsset.MimeType,
+	}, nil
+}
+
+func (s *inMemoryLibraryStore) GetPublication(ctx context.Context, id string) (library.Publication, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.ensureAvailable(); err != nil {
+		return library.Publication{}, err
+	}
+	if !library.IsValidUUID(id) {
+		return library.Publication{}, errors.Join(library.ErrInvalidInput, errors.New("id publikasi tidak valid"))
+	}
+	pub, ok := s.publications[id]
+	if !ok {
+		return library.Publication{}, library.ErrPublicationNotFound
+	}
+	return pub, nil
+}
+
+func (s *inMemoryLibraryStore) UpdatePublicationStatus(ctx context.Context, id string, input library.UpdatePublicationStatusInput) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.ensureAvailable(); err != nil {
+		return err
+	}
+	pub, ok := s.publications[id]
+	if !ok {
+		return library.ErrPublicationNotFound
+	}
+	pub.Status = input.Status
+	if input.ContainerID != nil {
+		v := *input.ContainerID
+		pub.ContainerID = &v
+	}
+	if input.MediaID != nil {
+		v := *input.MediaID
+		pub.MediaID = &v
+	}
+	pub.ErrorCode = input.ErrorCode
+	pub.ErrorMessage = input.ErrorMessage
+	pub.UpdatedAt = time.Now().UTC()
+	s.publications[id] = pub
+	return nil
 }
 
 type stubTokenVerifier struct {

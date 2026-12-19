@@ -16,6 +16,7 @@ import (
 
 	"github.com/contenthub/monorepo/apps/api-go/internal/db"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -1072,6 +1073,222 @@ func (r *Repository) GetDashboardSummary(ctx context.Context, workspaceID string
 	}
 
 	return summary, nil
+}
+
+func (r *Repository) CreatePublication(
+	ctx context.Context,
+	contentID string,
+	input CreatePublicationInput,
+) (QueuedPublicationContext, error) {
+	if !IsValidUUID(contentID) {
+		return QueuedPublicationContext{}, fmtInvalidInput("id konten tidak valid")
+	}
+	if !IsValidUUID(input.AssetID) {
+		return QueuedPublicationContext{}, fmtInvalidInput("asset_id harus berformat UUID yang valid")
+	}
+	platform, err := ValidatePublicationPlatform(input.Platform)
+	if err != nil {
+		return QueuedPublicationContext{}, err
+	}
+
+	pool, err := r.provider.GetReadyPool(ctx)
+	if err != nil {
+		return QueuedPublicationContext{}, err
+	}
+
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return QueuedPublicationContext{}, fmt.Errorf("library.CreatePublication.Begin: %w", err)
+	}
+	defer func() {
+		_ = tx.Rollback(ctx)
+	}()
+
+	const contentStateQuery = `
+		SELECT
+			(vr.id IS NOT NULL) AS has_active_validation,
+			COALESCE(vr.passed, FALSE) AS active_passed,
+			(
+				SELECT COUNT(*)::int
+				FROM drive_assets da
+				WHERE da.master_content_id = mc.id
+				  AND LOWER(da.mime_type) LIKE 'video/%'
+			) AS video_asset_count
+		FROM master_contents mc
+		LEFT JOIN validation_runs vr ON vr.id = mc.current_validation_run_id
+		WHERE mc.id = $1::uuid
+	`
+	var hasActiveValidation bool
+	var activePassed bool
+	var videoAssetCount int
+	if err := tx.QueryRow(ctx, contentStateQuery, strings.TrimSpace(contentID)).Scan(
+		&hasActiveValidation,
+		&activePassed,
+		&videoAssetCount,
+	); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return QueuedPublicationContext{}, ErrNotFound
+		}
+		return QueuedPublicationContext{}, fmt.Errorf("library.CreatePublication.CheckContent: %w", err)
+	}
+
+	if DeriveContentProgressStatus(hasActiveValidation, activePassed, videoAssetCount) != StatusSiapUnggah {
+		return QueuedPublicationContext{}, ErrContentNotReadyToPublish
+	}
+
+	const assetQuery = `
+		SELECT drive_file_id, mime_type, file_size_bytes
+		FROM drive_assets
+		WHERE id = $1::uuid
+		  AND master_content_id = $2::uuid
+	`
+	var driveFileID string
+	var mimeType string
+	var fileSizeBytes *int64
+	if err := tx.QueryRow(ctx, assetQuery, strings.TrimSpace(input.AssetID), strings.TrimSpace(contentID)).Scan(
+		&driveFileID,
+		&mimeType,
+		&fileSizeBytes,
+	); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return QueuedPublicationContext{}, ErrAssetNotFound
+		}
+		return QueuedPublicationContext{}, fmt.Errorf("library.CreatePublication.CheckAsset: %w", err)
+	}
+	if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(mimeType)), "video/") {
+		return QueuedPublicationContext{}, ErrAssetNotVideo
+	}
+
+	const insertQuery = `
+		INSERT INTO publications (master_content_id, drive_asset_id, platform, status)
+		VALUES ($1::uuid, $2::uuid, $3, 'queued')
+		RETURNING
+			id::text,
+			master_content_id::text,
+			drive_asset_id::text,
+			platform,
+			status,
+			container_id,
+			media_id,
+			error_code,
+			error_message,
+			created_at,
+			updated_at
+	`
+	pub, err := scanPublication(tx.QueryRow(ctx, insertQuery, strings.TrimSpace(contentID), strings.TrimSpace(input.AssetID), platform))
+	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+			return QueuedPublicationContext{}, ErrPublicationActiveConflict
+		}
+		return QueuedPublicationContext{}, fmt.Errorf("library.CreatePublication.Insert: %w", err)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return QueuedPublicationContext{}, fmt.Errorf("library.CreatePublication.Commit: %w", err)
+	}
+
+	return QueuedPublicationContext{
+		Publication:   pub,
+		DriveFileID:   driveFileID,
+		FileSizeBytes: fileSizeBytes,
+		MimeType:      mimeType,
+	}, nil
+}
+
+func (r *Repository) GetPublication(ctx context.Context, id string) (Publication, error) {
+	if !IsValidUUID(id) {
+		return Publication{}, fmtInvalidInput("id publikasi tidak valid")
+	}
+
+	pool, err := r.provider.GetReadyPool(ctx)
+	if err != nil {
+		return Publication{}, err
+	}
+
+	const query = `
+		SELECT
+			id::text,
+			master_content_id::text,
+			drive_asset_id::text,
+			platform,
+			status,
+			container_id,
+			media_id,
+			error_code,
+			error_message,
+			created_at,
+			updated_at
+		FROM publications
+		WHERE id = $1::uuid
+	`
+	pub, err := scanPublication(pool.QueryRow(ctx, query, strings.TrimSpace(id)))
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return Publication{}, ErrPublicationNotFound
+		}
+		return Publication{}, fmt.Errorf("library.GetPublication: %w", err)
+	}
+	return pub, nil
+}
+
+func (r *Repository) UpdatePublicationStatus(ctx context.Context, id string, input UpdatePublicationStatusInput) error {
+	if !IsValidUUID(id) {
+		return fmtInvalidInput("id publikasi tidak valid")
+	}
+
+	pool, err := r.provider.GetReadyPool(ctx)
+	if err != nil {
+		return err
+	}
+
+	const query = `
+		UPDATE publications
+		SET
+			status = $2,
+			container_id = COALESCE($3, container_id),
+			media_id = COALESCE($4, media_id),
+			error_code = $5,
+			error_message = $6,
+			updated_at = NOW()
+		WHERE id = $1::uuid
+		RETURNING id::text
+	`
+	var updatedID string
+	if err := pool.QueryRow(
+		ctx,
+		query,
+		strings.TrimSpace(id),
+		input.Status,
+		input.ContainerID,
+		input.MediaID,
+		input.ErrorCode,
+		input.ErrorMessage,
+	).Scan(&updatedID); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrPublicationNotFound
+		}
+		return fmt.Errorf("library.UpdatePublicationStatus: %w", err)
+	}
+	return nil
+}
+
+func scanPublication(scanner SQLRow) (Publication, error) {
+	var item Publication
+	err := scanner.Scan(
+		&item.ID,
+		&item.MasterContentID,
+		&item.DriveAssetID,
+		&item.Platform,
+		&item.Status,
+		&item.ContainerID,
+		&item.MediaID,
+		&item.ErrorCode,
+		&item.ErrorMessage,
+		&item.CreatedAt,
+		&item.UpdatedAt,
+	)
+	return item, err
 }
 
 func scanMasterContent(scanner SQLRow) (MasterContent, error) {

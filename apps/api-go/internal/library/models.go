@@ -20,11 +20,17 @@ const DefaultWorkspaceID = "00000000-0000-0000-0000-000000000001"
 var (
 	ErrNotFound      = errors.New("Naskah konten tidak ditemukan")
 	ErrInvalidInput  = errors.New("invalid input")
-	ErrConflict      = errors.New("Naskah ini sudah diubah orang lain")
-	ErrAssetConflict = errors.New("File Google Drive ini sudah ditautkan ke naskah konten lain.")
-	uuidPattern      = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
-	allowedTypes     = map[string]bool{"education": true, "general": true, "viral": true}
-	allowedPlatforms = map[string]bool{"tiktok": true, "youtube_shorts": true, "instagram_reels": true}
+	ErrConflict                  = errors.New("Naskah ini sudah diubah orang lain")
+	ErrAssetConflict             = errors.New("File Google Drive ini sudah ditautkan ke naskah konten lain.")
+	ErrPublicationNotFound       = errors.New("Publikasi tidak ditemukan.")
+	ErrPublicationActiveConflict = errors.New("Publikasi untuk video ini di platform tersebut sedang diproses.")
+	ErrContentNotReadyToPublish  = errors.New("Naskah belum berstatus siap_unggah. Pastikan validasi terakhir lolos dan video Drive sudah tertaut.")
+	ErrAssetNotFound             = errors.New("Aset video tidak ditemukan pada naskah ini.")
+	ErrAssetNotVideo             = errors.New("Hanya aset bertipe video/* yang dapat diunggah ke Instagram.")
+	uuidPattern                  = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+	allowedTypes                 = map[string]bool{"education": true, "general": true, "viral": true}
+	allowedPlatforms             = map[string]bool{"tiktok": true, "youtube_shorts": true, "instagram_reels": true}
+	allowedPublicationPlatforms  = map[string]bool{"instagram": true}
 	allowedAssetRoles = map[string]bool{
 		"script_md":      true,
 		"raw_video":      true,
@@ -57,6 +63,51 @@ type Store interface {
 	ListContentAssets(ctx context.Context, contentID string) ([]DriveAsset, error)
 	LinkContentAsset(ctx context.Context, contentID string, input LinkDriveAssetInput, expectedVersion int) (LinkedDriveAssetResponse, error)
 	GetDashboardSummary(ctx context.Context, workspaceID string) (DashboardSummary, error)
+	CreatePublication(ctx context.Context, contentID string, input CreatePublicationInput) (QueuedPublicationContext, error)
+	GetPublication(ctx context.Context, id string) (Publication, error)
+	UpdatePublicationStatus(ctx context.Context, id string, input UpdatePublicationStatusInput) error
+}
+
+const (
+	PublicationStatusQueued     = "queued"
+	PublicationStatusProcessing = "processing"
+	PublicationStatusPublished  = "published"
+	PublicationStatusFailed     = "failed"
+)
+
+type Publication struct {
+	ID              string    `json:"id"`
+	MasterContentID string    `json:"master_content_id"`
+	DriveAssetID    string    `json:"drive_asset_id"`
+	Platform        string    `json:"platform"`
+	Status          string    `json:"status"`
+	ContainerID     *string   `json:"container_id"`
+	MediaID         *string   `json:"media_id"`
+	ErrorCode       *string   `json:"error_code"`
+	ErrorMessage    *string   `json:"error_message"`
+	CreatedAt       time.Time `json:"created_at"`
+	UpdatedAt       time.Time `json:"updated_at"`
+}
+
+type CreatePublicationInput struct {
+	Platform string
+	AssetID  string
+	Caption  string
+}
+
+type UpdatePublicationStatusInput struct {
+	Status       string
+	ContainerID  *string
+	MediaID      *string
+	ErrorCode    *string
+	ErrorMessage *string
+}
+
+type QueuedPublicationContext struct {
+	Publication   Publication
+	DriveFileID   string
+	FileSizeBytes *int64
+	MimeType      string
 }
 
 const (
@@ -309,6 +360,14 @@ func ValidateAssetRole(raw string) (string, error) {
 	}
 	if !allowedAssetRoles[normalized] {
 		return "", fmtInvalidInput("asset_role harus script_md, raw_video, final_vertical, atau thumbnail")
+	}
+	return normalized, nil
+}
+
+func ValidatePublicationPlatform(raw string) (string, error) {
+	normalized := strings.ToLower(strings.TrimSpace(raw))
+	if !allowedPublicationPlatforms[normalized] {
+		return "", fmtInvalidInput("platform harus instagram")
 	}
 	return normalized, nil
 }

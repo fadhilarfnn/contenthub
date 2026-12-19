@@ -13,6 +13,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -28,6 +29,7 @@ import (
 type fakeDriveService struct {
 	listFn func(ctx context.Context) ([]drive.VideoFileMetadata, error)
 	getFn  func(ctx context.Context, fileID string) (drive.VerifiedFileMetadata, error)
+	openFn func(ctx context.Context, fileID string) (io.ReadCloser, int64, error)
 }
 
 func (f *fakeDriveService) ListVideoFiles(ctx context.Context) ([]drive.VideoFileMetadata, error) {
@@ -36,6 +38,13 @@ func (f *fakeDriveService) ListVideoFiles(ctx context.Context) ([]drive.VideoFil
 
 func (f *fakeDriveService) GetFileInFolder(ctx context.Context, fileID string) (drive.VerifiedFileMetadata, error) {
 	return f.getFn(ctx, fileID)
+}
+
+func (f *fakeDriveService) OpenFileMedia(ctx context.Context, fileID string) (io.ReadCloser, int64, error) {
+	if f.openFn != nil {
+		return f.openFn(ctx, fileID)
+	}
+	return nil, 0, drive.ErrDriveUnavailable
 }
 
 func newTestAuthController() *auth.Controller {

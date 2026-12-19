@@ -25,6 +25,7 @@ import (
 	"github.com/contenthub/monorepo/apps/api-go/internal/drive"
 	"github.com/contenthub/monorepo/apps/api-go/internal/dsl"
 	"github.com/contenthub/monorepo/apps/api-go/internal/httpapi"
+	"github.com/contenthub/monorepo/apps/api-go/internal/instagram"
 	"github.com/contenthub/monorepo/apps/api-go/internal/library"
 	"github.com/joho/godotenv"
 )
@@ -75,10 +76,11 @@ func main() {
 
 	authCtrl := auth.NewController(auth.Options{})
 	driveClient := drive.NewClient(drive.Options{})
+	igClient := instagram.NewClient(instagram.Options{})
 
 	server := &http.Server{
 		Addr:              addr,
-		Handler:           httpapi.NewRouter(repo, dslRunner, authCtrl, driveClient),
+		Handler:           httpapi.NewRouterWithInstagram(repo, dslRunner, authCtrl, driveClient, igClient),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      20 * time.Second,
