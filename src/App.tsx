@@ -7,6 +7,7 @@
 
 import React, { useCallback, useEffect, useState } from 'react';
 import {
+  BarChart3,
   BookOpenCheck,
   FileCode2,
   FolderKanban,
@@ -20,6 +21,7 @@ import type {
   AuthUser,
 } from '../apps/web/src/lib/api/openapi.types';
 import { ContentLibraryWorkbench } from './components/ContentLibraryWorkbench';
+import { DashboardSection } from './components/DashboardSection';
 import { GoogleLoginGate } from './components/GoogleLoginGate';
 import { OverviewSection } from './components/OverviewSection';
 import { ValidatorWorkbench } from './components/ValidatorWorkbench';
@@ -32,7 +34,13 @@ import {
   onUnauthorizedSession,
 } from './lib/api/authClient';
 
-type ActiveWorkspaceTab = 'library' | 'validator' | 'overview' | 'references' | 'openapi';
+type ActiveWorkspaceTab =
+  | 'dashboard'
+  | 'library'
+  | 'validator'
+  | 'overview'
+  | 'references'
+  | 'openapi';
 
 interface NavItem {
   id: ActiveWorkspaceTab;
@@ -43,6 +51,14 @@ interface NavItem {
 }
 
 const WORKSPACE_NAV_ITEMS: NavItem[] = [
+  {
+    id: 'dashboard',
+    label: 'Dashboard Progres',
+    breadcrumb: 'Ringkasan Progres Konten (Read-Only)',
+    description:
+      'Pantau jumlah naskah per status turunan, progres per seri, 5 naskah terakhir diubah, dan rata-rata skor validasi aktif tanpa fitur upload.',
+    icon: BarChart3,
+  },
   {
     id: 'library',
     label: 'Pustaka Konten',
@@ -86,7 +102,8 @@ const WORKSPACE_NAV_ITEMS: NavItem[] = [
 ];
 
 export function App(): React.ReactElement {
-  const [activeTab, setActiveTab] = useState<ActiveWorkspaceTab>('library');
+  const [activeTab, setActiveTab] = useState<ActiveWorkspaceTab>('dashboard');
+  const [pendingContentId, setPendingContentId] = useState<string | null>(null);
   const [authLoading, setAuthLoading] = useState<boolean>(true);
   const [authConfig, setAuthConfig] = useState<AuthConfigResponse | null>(null);
   const [authConfigError, setAuthConfigError] = useState<string | null>(null);
@@ -173,7 +190,7 @@ export function App(): React.ReactElement {
               href="#top"
               onClick={(e) => {
                 e.preventDefault();
-                setActiveTab('library');
+                setActiveTab('dashboard');
               }}
               className="text-base font-bold tracking-tight text-slate-900 whitespace-nowrap"
             >
@@ -268,8 +285,21 @@ export function App(): React.ReactElement {
             </p>
           </div>
 
+          {activeTab === 'dashboard' && (
+            <DashboardSection
+              onSelectContent={(contentId) => {
+                setPendingContentId(contentId);
+                setActiveTab('library');
+              }}
+              onOpenLibrary={() => setActiveTab('library')}
+            />
+          )}
           {activeTab === 'library' && (
-            <ContentLibraryWorkbench onOpenLocalValidator={() => setActiveTab('validator')} />
+            <ContentLibraryWorkbench
+              onOpenLocalValidator={() => setActiveTab('validator')}
+              initialSelectedContentId={pendingContentId}
+              onInitialSelectionHandled={() => setPendingContentId(null)}
+            />
           )}
           {activeTab === 'overview' && (
             <OverviewSection onNavigate={(target) => setActiveTab(target)} />
@@ -280,8 +310,8 @@ export function App(): React.ReactElement {
         </main>
 
         <footer className="px-6 py-4 border-t border-slate-200 bg-white text-xs text-slate-500 flex flex-wrap items-center justify-between gap-4">
-          <span>ContentHub · Vite + React · Express (TypeScript) · Rust WASM · PostgreSQL</span>
-          <span>Kontrak Tunggal: contracts/openapi.yaml v1.2.0 · contracts/dsl-rules/*.json</span>
+          <span>ContentHub · Vite + React · Go / Express API · Rust DSL · PostgreSQL</span>
+          <span>Kontrak Tunggal: contracts/openapi.yaml v1.3.0 · contracts/dsl-rules/*.json</span>
         </footer>
       </div>
     </div>

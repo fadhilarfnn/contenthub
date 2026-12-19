@@ -232,6 +232,16 @@ export const OPENAPI_ENDPOINTS: OpenApiEndpointItem[] = [
   },
   {
     method: 'GET',
+    path: '/dashboard/summary',
+    tag: 'Library',
+    operationId: 'getDashboardSummary',
+    summary: 'Ambil ringkasan progres konten read-only (status turunan, per seri, 5 terakhir diubah, & rata-rata skor validasi aktif).',
+    executionBoundary: 'apps/api-go (Single CTE Aggregate Query)',
+    responseCode: '200 OK',
+    schemaRef: 'DashboardSummaryResponse',
+  },
+  {
+    method: 'GET',
     path: '/series',
     tag: 'Library',
     operationId: 'listSeries',

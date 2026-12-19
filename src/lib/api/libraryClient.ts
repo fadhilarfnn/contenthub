@@ -7,6 +7,7 @@
 
 import type {
   ContentSeries,
+  DashboardSummaryResponse,
   DriveAsset,
   DriveAssetRole,
   DriveFileMetadata,
@@ -199,6 +200,13 @@ export async function listDriveVideoFiles(): Promise<DriveFileMetadata[]> {
     throw new LibraryApiError(classifyInvalidJsonResponse(200, JSON.stringify(payload)));
   }
   return payload.data;
+}
+
+export async function getDashboardSummary(
+  workspaceId?: string
+): Promise<DashboardSummaryResponse> {
+  const qs = workspaceId ? `?workspace_id=${encodeURIComponent(workspaceId)}` : '';
+  return requestJson<DashboardSummaryResponse>(`/dashboard/summary${qs}`);
 }
 
 export async function linkContentDriveAsset(

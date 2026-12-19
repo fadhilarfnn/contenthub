@@ -55,10 +55,14 @@ const CONTENT_TYPE_LABELS: Record<'education' | 'general' | 'viral', string> = {
 
 interface ContentLibraryWorkbenchProps {
   onOpenLocalValidator?: () => void;
+  initialSelectedContentId?: string | null;
+  onInitialSelectionHandled?: () => void;
 }
 
 export const ContentLibraryWorkbench: React.FC<ContentLibraryWorkbenchProps> = ({
   onOpenLocalValidator,
+  initialSelectedContentId,
+  onInitialSelectionHandled,
 }) => {
   const [seriesList, setSeriesList] = useState<ContentSeries[]>([]);
   const [contents, setContents] = useState<MasterContent[]>([]);
@@ -154,6 +158,32 @@ export const ContentLibraryWorkbench: React.FC<ContentLibraryWorkbenchProps> = (
     void loadLibrary();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedSeriesFilter]);
+
+  useEffect(() => {
+    if (!initialSelectedContentId) {
+      return;
+    }
+    if (selectedSeriesFilter !== '') {
+      setSelectedSeriesFilter('');
+      return;
+    }
+    const found = contents.find((item) => item.id === initialSelectedContentId);
+    if (found) {
+      setSelectedContentId(found.id);
+      onInitialSelectionHandled?.();
+    } else if (!loading) {
+      void loadLibrary(initialSelectedContentId).finally(() => {
+        onInitialSelectionHandled?.();
+      });
+    }
+  }, [
+    initialSelectedContentId,
+    selectedSeriesFilter,
+    contents,
+    loading,
+    loadLibrary,
+    onInitialSelectionHandled,
+  ]);
 
   const selectedContent = useMemo(
     () => contents.find((item) => item.id === selectedContentId) ?? null,
