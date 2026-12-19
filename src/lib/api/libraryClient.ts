@@ -7,12 +7,14 @@
 
 import type {
   ContentSeries,
+  CreatePublicationRequest,
   DashboardSummaryResponse,
   DriveAsset,
   DriveAssetRole,
   DriveFileMetadata,
   LinkedDriveAssetResponse,
   MasterContent,
+  PublicationRecord,
   ValidationRunResult,
 } from '../../../apps/web/src/lib/api/openapi.types';
 import {
@@ -27,6 +29,7 @@ export {
   LibraryApiError,
   formatDriveAssetError,
   formatFileSizeBytes,
+  formatPublicationError,
   isBackendOutageError,
 } from './backendStatus';
 export type { BackendErrorCode, BackendFailureInfo } from './backendStatus';
@@ -221,4 +224,21 @@ export async function linkContentDriveAsset(
     method: 'POST',
     body: JSON.stringify(input),
   });
+}
+
+export async function createContentPublication(
+  contentId: string,
+  input: CreatePublicationRequest
+): Promise<PublicationRecord> {
+  return requestJson<PublicationRecord>(
+    `/contents/${encodeURIComponent(contentId)}/publications`,
+    {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }
+  );
+}
+
+export async function getPublicationStatus(publicationId: string): Promise<PublicationRecord> {
+  return requestJson<PublicationRecord>(`/publications/${encodeURIComponent(publicationId)}`);
 }

@@ -82,6 +82,22 @@ export function classifyHttpFailure(
     };
   }
 
+  if (serverCode === 'INSTAGRAM_NOT_CONFIGURED' || serverCode === 'INSTAGRAM_UNAVAILABLE') {
+    return {
+      code: 'HTTP_ERROR',
+      status,
+      title:
+        serverCode === 'INSTAGRAM_NOT_CONFIGURED'
+          ? 'Integrasi Instagram uji belum dikonfigurasi'
+          : 'Layanan Instagram sementara tidak dapat dijangkau',
+      message:
+        serverCode === 'INSTAGRAM_NOT_CONFIGURED'
+          ? 'Integrasi Instagram uji belum dikonfigurasi di server (INSTAGRAM_TEST_ACCOUNT_ID / INSTAGRAM_TEST_ACCESS_TOKEN).'
+          : 'Layanan Instagram API tidak dapat dijangkau saat ini.',
+      serverCode,
+    };
+  }
+
   if (
     serverCode === 'API_UNREACHABLE' ||
     status === 502 ||
@@ -102,13 +118,18 @@ export function classifyHttpFailure(
   }
 
   if (status === 409) {
+    let title = 'Konflik versi naskah';
+    if (serverCode === 'ASSET_ALREADY_LINKED') {
+      title = 'File Drive sudah tertaut ke naskah lain';
+    } else if (serverCode === 'PUBLICATION_ALREADY_ACTIVE') {
+      title = 'Publikasi sedang diproses';
+    } else if (serverCode === 'CONTENT_NOT_READY_TO_PUBLISH') {
+      title = 'Naskah belum siap diunggah';
+    }
     return {
       code: 'HTTP_ERROR',
       status: 409,
-      title:
-        serverCode === 'ASSET_ALREADY_LINKED'
-          ? 'File Drive sudah tertaut ke naskah lain'
-          : 'Konflik versi naskah',
+      title,
       message: serverError || 'Naskah ini sudah diubah orang lain',
       details: serverDetails,
       serverCode: serverCode || undefined,
@@ -205,6 +226,30 @@ export function formatDriveAssetError(err: unknown, fallbackMessage: string): st
     }
     if (err.serverCode === 'DRIVE_FILE_NOT_FOUND' || err.status === 404) {
       return 'File video Google Drive tidak ditemukan atau sudah dihapus.';
+    }
+    if (err.message) {
+      return err.message;
+    }
+  }
+  return err instanceof Error && err.message ? err.message : fallbackMessage;
+}
+
+export function formatPublicationError(err: unknown, fallbackMessage: string): string {
+  if (err instanceof LibraryApiError) {
+    if (err.serverCode === 'INSTAGRAM_NOT_CONFIGURED') {
+      return 'Integrasi Instagram uji belum dikonfigurasi di server. Atur akun dan token uji terlebih dahulu.';
+    }
+    if (err.serverCode === 'CONTENT_NOT_READY_TO_PUBLISH') {
+      return 'Naskah belum berstatus siap_unggah. Pastikan validasi terakhir lolos dan minimal 1 video Drive sudah tertaut.';
+    }
+    if (err.serverCode === 'PUBLICATION_ALREADY_ACTIVE') {
+      return 'Publikasi untuk video ini ke Instagram masih sedang diproses. Tunggu hingga selesai sebelum mengunggah ulang.';
+    }
+    if (err.serverCode === 'INVALID_ASSET_TYPE') {
+      return 'Hanya aset bertipe video (video/*) yang dapat diunggah ke Instagram Reels.';
+    }
+    if (err.serverCode === 'ASSET_NOT_FOUND' || err.status === 404) {
+      return 'Aset video tidak ditemukan pada naskah ini.';
     }
     if (err.message) {
       return err.message;

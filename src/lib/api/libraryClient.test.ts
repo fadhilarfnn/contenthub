@@ -7,6 +7,7 @@ import {
   classifyNetworkException,
   formatDriveAssetError,
   formatFileSizeBytes,
+  formatPublicationError,
   isBackendOutageError,
 } from './backendStatus';
 
@@ -119,4 +120,37 @@ test('formatFileSizeBytes formats null, bytes, KB, MB, and GB cleanly', () => {
   assert.equal(formatFileSizeBytes(2048), '2.0 KB');
   assert.equal(formatFileSizeBytes(5 * 1024 * 1024), '5.0 MB');
   assert.equal(formatFileSizeBytes(2 * 1024 * 1024 * 1024), '2.00 GB');
+});
+
+test('classifies Instagram publication errors distinctly from global backend outage', () => {
+  const notCfgInfo = classifyHttpFailure(
+    503,
+    { code: 'INSTAGRAM_NOT_CONFIGURED', error: 'missing env' },
+    '{"code":"INSTAGRAM_NOT_CONFIGURED"}'
+  );
+  const notCfgErr = new LibraryApiError(notCfgInfo);
+  assert.equal(notCfgInfo.code, 'HTTP_ERROR');
+  assert.equal(notCfgInfo.serverCode, 'INSTAGRAM_NOT_CONFIGURED');
+  assert.equal(isBackendOutageError(notCfgErr), false);
+  assert.match(formatPublicationError(notCfgErr, 'fallback'), /belum dikonfigurasi/i);
+
+  const notReadyErr = new LibraryApiError(
+    classifyHttpFailure(
+      409,
+      { code: 'CONTENT_NOT_READY_TO_PUBLISH', error: 'not ready' },
+      '{}'
+    )
+  );
+  assert.equal(isBackendOutageError(notReadyErr), false);
+  assert.match(formatPublicationError(notReadyErr, 'fallback'), /siap_unggah/i);
+
+  const activeErr = new LibraryApiError(
+    classifyHttpFailure(
+      409,
+      { code: 'PUBLICATION_ALREADY_ACTIVE', error: 'already active' },
+      '{}'
+    )
+  );
+  assert.equal(isBackendOutageError(activeErr), false);
+  assert.match(formatPublicationError(activeErr, 'fallback'), /masih sedang diproses/i);
 });

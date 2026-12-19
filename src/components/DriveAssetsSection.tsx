@@ -2,35 +2,46 @@
  * File      : DriveAssetsSection.tsx
  * Proyek    : ContentHub
  * Deskripsi : Bagian "Video Drive" pada detail naskah Pustaka Konten untuk
- *             melihat aset tertaut (PostgreSQL) & menautkan video Google Drive (read-only)
+ *             melihat aset tertaut (PostgreSQL), menautkan video Google Drive (read-only),
+ *             dan mengunggah video tertaut ke Instagram Reels (spike 1 akun uji).
  * ============================================================ */
 
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
   Film,
   FolderOpen,
   Link2,
+  Loader2,
   RefreshCw,
+  Upload,
   X,
 } from 'lucide-react';
 import type {
   DriveAsset,
   DriveFileMetadata,
+  PublicationRecord,
 } from '../../apps/web/src/lib/api/openapi.types';
 import {
   LibraryApiError,
+  createContentPublication,
   formatDriveAssetError,
   formatFileSizeBytes,
+  formatPublicationError,
+  getPublicationStatus,
   linkContentDriveAsset,
   listContentAssets,
   listDriveVideoFiles,
 } from '../lib/api/libraryClient';
 
+const MAX_INSTAGRAM_CAPTION_LENGTH = 2200;
+const PUBLICATION_POLL_INTERVAL_MS = 2500;
+
 interface DriveAssetsSectionProps {
   contentId: string;
   contentVersion: number;
+  isValidationPassed?: boolean;
   onVersionUpdated: (contentId: string, nextVersion: number) => void;
   onReloadContent: () => Promise<void>;
 }
@@ -46,9 +57,14 @@ function formatDateTimeID(isoString: string): string {
   });
 }
 
+function isActivePublication(pub: PublicationRecord | undefined): boolean {
+  return pub?.status === 'queued' || pub?.status === 'processing';
+}
+
 export const DriveAssetsSection: React.FC<DriveAssetsSectionProps> = ({
   contentId,
   contentVersion,
+  isValidationPassed = false,
   onVersionUpdated,
   onReloadContent,
 }) => {
@@ -64,8 +80,68 @@ export const DriveAssetsSection: React.FC<DriveAssetsSectionProps> = ({
   const [hasVersionConflict, setHasVersionConflict] = useState<boolean>(false);
   const [driveNotice, setDriveNotice] = useState<string | null>(null);
 
+  // State unggah Instagram Reels per aset
+  const [uploadAssetId, setUploadAssetId] = useState<string | null>(null);
+  const [captionDraft, setCaptionDraft] = useState<string>('');
+  const [confirmedLivePost, setConfirmedLivePost] = useState<boolean>(false);
+  const [submittingAssetId, setSubmittingAssetId] = useState<string | null>(null);
+  const [uploadErrorsByAsset, setUploadErrorsByAsset] = useState<Record<string, string>>({});
+  const [publicationsByAsset, setPublicationsByAsset] = useState<Record<string, PublicationRecord>>(
+    {}
+  );
+
+  const pollTimersRef = useRef<Record<string, ReturnType<typeof setInterval>>>({});
+
+  const stopPollingAsset = useCallback((assetId: string) => {
+    const timer = pollTimersRef.current[assetId];
+    if (timer) {
+      clearInterval(timer);
+      delete pollTimersRef.current[assetId];
+    }
+  }, []);
+
+  const stopAllPolling = useCallback(() => {
+    for (const key of Object.keys(pollTimersRef.current)) {
+      clearInterval(pollTimersRef.current[key]);
+      delete pollTimersRef.current[key];
+    }
+  }, []);
+
+  const startPollingPublication = useCallback(
+    (assetId: string, publicationId: string) => {
+      stopPollingAsset(assetId);
+      pollTimersRef.current[assetId] = setInterval(() => {
+        void getPublicationStatus(publicationId)
+          .then((latest) => {
+            setPublicationsByAsset((prev) => ({ ...prev, [assetId]: latest }));
+            if (latest.status === 'published' || latest.status === 'failed') {
+              stopPollingAsset(assetId);
+            }
+          })
+          .catch((err) => {
+            stopPollingAsset(assetId);
+            setUploadErrorsByAsset((prev) => ({
+              ...prev,
+              [assetId]: formatPublicationError(
+                err,
+                'Gagal memeriksa status publikasi Instagram.'
+              ),
+            }));
+          });
+      }, PUBLICATION_POLL_INTERVAL_MS);
+    },
+    [stopPollingAsset]
+  );
+
+  useEffect(() => {
+    return () => {
+      stopAllPolling();
+    };
+  }, [stopAllPolling]);
+
   useEffect(() => {
     let active = true;
+    stopAllPolling();
     setLoadingAssets(true);
     setAssetsError(null);
     setPickerOpen(false);
@@ -73,6 +149,11 @@ export const DriveAssetsSection: React.FC<DriveAssetsSectionProps> = ({
     setDriveError(null);
     setHasVersionConflict(false);
     setDriveNotice(null);
+    setUploadAssetId(null);
+    setCaptionDraft('');
+    setConfirmedLivePost(false);
+    setUploadErrorsByAsset({});
+    setPublicationsByAsset({});
 
     listContentAssets(contentId)
       .then((items) => {
@@ -97,7 +178,7 @@ export const DriveAssetsSection: React.FC<DriveAssetsSectionProps> = ({
     return () => {
       active = false;
     };
-  }, [contentId]);
+  }, [contentId, stopAllPolling]);
 
   const loadDrivePickerFiles = useCallback(async () => {
     setLoadingDriveFiles(true);
@@ -167,6 +248,59 @@ export const DriveAssetsSection: React.FC<DriveAssetsSectionProps> = ({
     }
   };
 
+  const handleOpenUploadForm = (assetId: string): void => {
+    setUploadAssetId(assetId);
+    setCaptionDraft('');
+    setConfirmedLivePost(false);
+    setUploadErrorsByAsset((prev) => {
+      const next = { ...prev };
+      delete next[assetId];
+      return next;
+    });
+  };
+
+  const handleCloseUploadForm = (): void => {
+    setUploadAssetId(null);
+    setCaptionDraft('');
+    setConfirmedLivePost(false);
+  };
+
+  const handleSubmitInstagramUpload = async (asset: DriveAsset): Promise<void> => {
+    if (!confirmedLivePost) {
+      return;
+    }
+    setSubmittingAssetId(asset.id);
+    setUploadErrorsByAsset((prev) => {
+      const next = { ...prev };
+      delete next[asset.id];
+      return next;
+    });
+
+    try {
+      const trimmedCaption = captionDraft.trim();
+      const created = await createContentPublication(contentId, {
+        platform: 'instagram',
+        asset_id: asset.id,
+        ...(trimmedCaption ? { caption: trimmedCaption } : {}),
+      });
+      setPublicationsByAsset((prev) => ({ ...prev, [asset.id]: created }));
+      handleCloseUploadForm();
+      if (isActivePublication(created)) {
+        startPollingPublication(asset.id, created.id);
+      }
+    } catch (err) {
+      setUploadErrorsByAsset((prev) => ({
+        ...prev,
+        [asset.id]: formatPublicationError(err, 'Gagal memulai unggahan ke Instagram Reels.'),
+      }));
+    } finally {
+      setSubmittingAssetId(null);
+    }
+  };
+
+  const isContentReadyForUpload =
+    isValidationPassed && assets.some((a) => a.mime_type.toLowerCase().startsWith('video/'));
+
   return (
     <section
       aria-labelledby="video-drive-heading"
@@ -235,33 +369,194 @@ export const DriveAssetsSection: React.FC<DriveAssetsSectionProps> = ({
             <strong>Pilih dari Drive</strong> untuk menautkan video.
           </p>
         ) : (
-          <div className="overflow-x-auto border border-slate-200">
-            <table className="w-full text-left border-collapse text-xs">
-              <thead>
-                <tr className="border-b border-slate-200 bg-slate-50/70 text-slate-600">
-                  <th className="py-2 px-3 font-semibold">Nama File</th>
-                  <th className="py-2 px-3 font-semibold">Tipe</th>
-                  <th className="py-2 px-3 font-semibold text-right">Ukuran</th>
-                  <th className="py-2 px-3 font-semibold text-right">Ditautkan</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-200">
-                {assets.map((asset) => (
-                  <tr key={asset.id} className="hover:bg-slate-50">
-                    <td className="py-2 px-3 font-medium text-slate-900">{asset.file_name}</td>
-                    <td className="py-2 px-3 font-mono text-[11px] text-slate-600">
-                      {asset.mime_type}
-                    </td>
-                    <td className="py-2 px-3 font-mono tabular-nums text-right text-slate-700">
-                      {formatFileSizeBytes(asset.file_size_bytes)}
-                    </td>
-                    <td className="py-2 px-3 text-right text-slate-600 whitespace-nowrap">
-                      {formatDateTimeID(asset.last_synced_at)}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+          <div className="divide-y divide-slate-200 border border-slate-200">
+            {assets.map((asset) => {
+              const isVideo = asset.mime_type.toLowerCase().startsWith('video/');
+              const pub = publicationsByAsset[asset.id];
+              const pubActive = isActivePublication(pub);
+              const isFormOpen = uploadAssetId === asset.id;
+              const isSubmittingThis = submittingAssetId === asset.id;
+              const assetError = uploadErrorsByAsset[asset.id];
+
+              return (
+                <div key={asset.id} className="p-3.5 space-y-2.5 bg-white">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <p className="text-xs font-semibold text-slate-900 break-all">
+                        {asset.file_name}
+                      </p>
+                      <p className="text-[11px] text-slate-500 font-mono mt-0.5 tabular-nums">
+                        {asset.mime_type} · {formatFileSizeBytes(asset.file_size_bytes)} · Ditautkan{' '}
+                        {formatDateTimeID(asset.last_synced_at)}
+                      </p>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      {pub && pubActive && (
+                        <span
+                          role="status"
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium text-blue-900 bg-blue-50 border border-blue-200 rounded"
+                        >
+                          <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                          <span>Memproses...</span>
+                        </span>
+                      )}
+                      {pub?.status === 'published' && (
+                        <span
+                          role="status"
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium text-emerald-900 bg-emerald-50 border border-emerald-200 rounded"
+                        >
+                          <CheckCircle2 className="w-3 h-3 text-emerald-700" aria-hidden="true" />
+                          <span>Berhasil diunggah</span>
+                        </span>
+                      )}
+                      {pub?.status === 'failed' && (
+                        <span
+                          role="status"
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium text-red-900 bg-red-50 border border-red-200 rounded"
+                        >
+                          <AlertTriangle className="w-3 h-3 text-red-700" aria-hidden="true" />
+                          <span>Gagal</span>
+                        </span>
+                      )}
+
+                      {isVideo && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            isFormOpen ? handleCloseUploadForm() : handleOpenUploadForm(asset.id)
+                          }
+                          disabled={pubActive || isSubmittingThis}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] font-medium text-slate-800 bg-white border border-slate-300 rounded hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap"
+                        >
+                          <Upload className="w-3 h-3" aria-hidden="true" />
+                          <span>
+                            {pubActive ? 'Sedang Mengunggah...' : 'Unggah ke Instagram'}
+                          </span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {pub?.status === 'published' && pub.media_id && (
+                    <p className="text-[11px] text-emerald-800 font-mono">
+                      Instagram Media ID: {pub.media_id}
+                    </p>
+                  )}
+
+                  {pub?.status === 'failed' && (
+                    <div
+                      role="alert"
+                      className="flex items-start gap-2 p-2.5 border border-red-200 bg-red-50 text-[11px] text-red-900"
+                    >
+                      <AlertTriangle
+                        className="w-3.5 h-3.5 text-red-700 shrink-0 mt-0.5"
+                        aria-hidden="true"
+                      />
+                      <span>
+                        {pub.error_message || 'Unggahan Instagram Reels gagal.'}
+                        {pub.error_code ? ` (${pub.error_code})` : ''}
+                      </span>
+                    </div>
+                  )}
+
+                  {assetError && (
+                    <div
+                      role="alert"
+                      className="flex items-start gap-2 p-2.5 border border-red-200 bg-red-50 text-[11px] text-red-900"
+                    >
+                      <AlertTriangle
+                        className="w-3.5 h-3.5 text-red-700 shrink-0 mt-0.5"
+                        aria-hidden="true"
+                      />
+                      <span>{assetError}</span>
+                    </div>
+                  )}
+
+                  {isFormOpen && (
+                    <div className="border border-amber-300 bg-amber-50/60 p-3 space-y-3">
+                      <div className="flex items-start gap-2 text-xs text-amber-950">
+                        <AlertTriangle
+                          className="w-4 h-4 text-amber-700 shrink-0 mt-0.5"
+                          aria-hidden="true"
+                        />
+                        <div className="space-y-1">
+                          <p className="font-semibold">
+                            Ini akan benar-benar memposting ke akun Instagram
+                          </p>
+                          {!isContentReadyForUpload && (
+                            <p className="text-[11px] text-amber-900">
+                              Catatan: naskah ini belum berstatus siap_unggah (validasi terakhir
+                              belum lolos). Server akan menolak unggahan sampai validasi lolos.
+                            </p>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="space-y-1">
+                        <label
+                          htmlFor={`ig-caption-${asset.id}`}
+                          className="block text-[11px] font-medium text-slate-800"
+                        >
+                          Caption Instagram Reels (opsional)
+                        </label>
+                        <textarea
+                          id={`ig-caption-${asset.id}`}
+                          rows={3}
+                          maxLength={MAX_INSTAGRAM_CAPTION_LENGTH}
+                          value={captionDraft}
+                          onChange={(e) => setCaptionDraft(e.target.value)}
+                          placeholder="Tulis caption dan hashtag untuk Instagram Reels..."
+                          className="w-full px-2.5 py-2 text-xs bg-white border border-slate-300 rounded focus:outline-none focus:border-blue-600"
+                        />
+                        <p className="text-[10px] font-mono tabular-nums text-slate-500 text-right">
+                          {captionDraft.length}/{MAX_INSTAGRAM_CAPTION_LENGTH}
+                        </p>
+                      </div>
+
+                      <label className="flex items-start gap-2 text-[11px] text-slate-900 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={confirmedLivePost}
+                          onChange={(e) => setConfirmedLivePost(e.target.checked)}
+                          className="mt-0.5 rounded border-slate-400"
+                        />
+                        <span>
+                          Saya paham dan mengonfirmasi: ini akan benar-benar memposting ke akun
+                          Instagram.
+                        </span>
+                      </label>
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => void handleSubmitInstagramUpload(asset)}
+                          disabled={!confirmedLivePost || isSubmittingThis}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-slate-900 rounded hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap"
+                        >
+                          {isSubmittingThis ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                          ) : (
+                            <Upload className="w-3.5 h-3.5" aria-hidden="true" />
+                          )}
+                          <span>
+                            {isSubmittingThis ? 'Mengirim...' : 'Konfirmasi & Unggah'}
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleCloseUploadForm}
+                          disabled={isSubmittingThis}
+                          className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded hover:bg-slate-100 disabled:opacity-50"
+                        >
+                          <span>Batal</span>
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
           </div>
         )}
 

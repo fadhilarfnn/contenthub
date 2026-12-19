@@ -1050,6 +1050,7 @@ export const ContentLibraryWorkbench: React.FC<ContentLibraryWorkbenchProps> = (
         <DriveAssetsSection
           contentId={selectedContent.id}
           contentVersion={selectedContent.version}
+          isValidationPassed={selectedContent.latest_validation_passed === true}
           onVersionUpdated={(contentId, nextVersion) => {
             setContents((prev) =>
               prev.map((item) =>
