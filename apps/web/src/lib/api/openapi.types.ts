@@ -120,11 +120,30 @@ export interface LinkedDriveAssetResponse extends DriveAsset {
 
 export type PublicationPlatform = 'instagram';
 
+export type SocialAccountStatus = 'active' | 'disabled';
+
+export interface ManagedSocialAccount {
+  id: string;
+  platform: PublicationPlatform;
+  external_account_id: string;
+  display_name: string;
+  status: SocialAccountStatus;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CreateSocialAccountRequest {
+  platform: PublicationPlatform;
+  external_account_id: string;
+  access_token: string;
+}
+
 export type PublicationStatus = 'queued' | 'processing' | 'published' | 'failed';
 
 export interface CreatePublicationRequest {
   platform: PublicationPlatform;
   asset_id: string;
+  account_id: string;
   caption?: string;
 }
 
@@ -132,6 +151,7 @@ export interface PublicationRecord {
   id: string;
   master_content_id: string;
   drive_asset_id: string;
+  social_account_id: string | null;
   platform: PublicationPlatform;
   status: PublicationStatus;
   container_id: string | null;

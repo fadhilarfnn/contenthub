@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: ContentHub Core API
-  version: 1.4.0
+  version: 1.5.0
   summary: Single Source of Truth REST Contract for ContentHub (Express TypeScript API <-> Vite + React Web Client)
   description: >-
     Kontrak OpenAPI tunggal sesuai Bagian 2 AGENT.md. Backend aktif berjalan di Express (TypeScript) pada port 3000
@@ -494,11 +494,142 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
 
+  /social-accounts:
+    get:
+      tags: [Accounts]
+      operationId: listManagedSocialAccounts
+      summary: Ambil daftar akun sosial media yang terdaftar tanpa mengembalikan token
+      security:
+        - SessionCookie: []
+      responses:
+        '200':
+          description: Daftar akun sosial media tanpa token
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/ManagedSocialAccount'
+        '401':
+          description: Pengguna belum terautentikasi
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: Kunci enkripsi TOKEN_ENCRYPTION_KEY belum valid (SOCIAL_ACCOUNTS_NOT_CONFIGURED) atau database tidak terjangkau (DATABASE_UNAVAILABLE)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+    post:
+      tags: [Accounts]
+      operationId: createManagedSocialAccount
+      summary: Validasi akun Instagram ke Graph API lalu simpan token terenkripsi AES-256-GCM
+      security:
+        - SessionCookie: []
+        - CsrfTokenHeader: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateSocialAccountRequest'
+      responses:
+        '201':
+          description: Akun sosial media tervalidasi dan disimpan terenkripsi (respons tidak memuat token)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ManagedSocialAccount'
+        '400':
+          description: Input tidak valid atau validasi akun ke Instagram gagal (INSTAGRAM_ACCOUNT_VALIDATION_FAILED)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Pengguna belum terautentikasi
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: Validasi CSRF gagal
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: Akun platform dan external_account_id yang sama sudah terdaftar (SOCIAL_ACCOUNT_ALREADY_EXISTS)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: Kunci enkripsi TOKEN_ENCRYPTION_KEY belum valid (SOCIAL_ACCOUNTS_NOT_CONFIGURED) atau database tidak terjangkau (DATABASE_UNAVAILABLE)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /social-accounts/{id}:
+    delete:
+      tags: [Accounts]
+      operationId: disableManagedSocialAccount
+      summary: Nonaktifkan akun sosial media dan hapus token terenkripsi (publikasi lama tetap tersimpan)
+      security:
+        - SessionCookie: []
+        - CsrfTokenHeader: []
+      parameters:
+        - $ref: '#/components/parameters/ResourceIdPath'
+      responses:
+        '200':
+          description: Akun dinonaktifkan dan token dihapus
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ManagedSocialAccount'
+        '400':
+          description: ID akun tidak valid
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Pengguna belum terautentikasi
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: Validasi CSRF gagal
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Akun sosial media tidak ditemukan (SOCIAL_ACCOUNT_NOT_FOUND)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: Kunci enkripsi TOKEN_ENCRYPTION_KEY belum valid (SOCIAL_ACCOUNTS_NOT_CONFIGURED) atau database tidak terjangkau (DATABASE_UNAVAILABLE)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
   /contents/{id}/publications:
     post:
       tags: [Scheduler]
       operationId: createContentPublication
-      summary: Jadwalkan unggahan video Google Drive tertaut ke Instagram Reels secara asinkron (spike 1 akun uji dari env, tanpa menyimpan video ke disk)
+      summary: Jadwalkan unggahan video Google Drive tertaut ke akun Instagram Reels terpilih secara asinkron (tanpa menyimpan video ke disk)
       security:
         - SessionCookie: []
         - CsrfTokenHeader: []
@@ -536,19 +667,19 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '404':
-          description: Naskah konten atau aset video tidak ditemukan pada naskah tersebut
+          description: Naskah konten, aset video, atau akun sosial media (SOCIAL_ACCOUNT_NOT_FOUND) tidak ditemukan
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '409':
-          description: Naskah belum berstatus siap_unggah (CONTENT_NOT_READY_TO_PUBLISH) atau masih ada publikasi aktif untuk aset dan platform yang sama (PUBLICATION_ALREADY_ACTIVE)
+          description: Naskah belum berstatus siap_unggah (CONTENT_NOT_READY_TO_PUBLISH), akun dinonaktifkan (SOCIAL_ACCOUNT_DISABLED), atau masih ada publikasi aktif untuk aset, platform, dan akun yang sama (PUBLICATION_ALREADY_ACTIVE)
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '503':
-          description: Konfigurasi Instagram uji (INSTAGRAM_TEST_ACCOUNT_ID / INSTAGRAM_TEST_ACCESS_TOKEN) belum lengkap (INSTAGRAM_NOT_CONFIGURED) atau database tidak terjangkau (DATABASE_UNAVAILABLE)
+          description: Kunci enkripsi TOKEN_ENCRYPTION_KEY belum valid (SOCIAL_ACCOUNTS_NOT_CONFIGURED) atau database tidak terjangkau (DATABASE_UNAVAILABLE)
           content:
             application/json:
               schema:
@@ -1036,6 +1167,33 @@ components:
           properties:
             content_version: { type: integer, minimum: 1 }
 
+    SocialAccountStatus:
+      type: string
+      enum: [active, disabled]
+
+    ManagedSocialAccount:
+      type: object
+      required: [id, platform, external_account_id, display_name, status, created_at, updated_at]
+      properties:
+        id: { type: string, format: uuid }
+        platform:
+          $ref: '#/components/schemas/PublicationPlatform'
+        external_account_id: { type: string }
+        display_name: { type: string }
+        status:
+          $ref: '#/components/schemas/SocialAccountStatus'
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+
+    CreateSocialAccountRequest:
+      type: object
+      required: [platform, external_account_id, access_token]
+      properties:
+        platform:
+          $ref: '#/components/schemas/PublicationPlatform'
+        external_account_id: { type: string, minLength: 1, maxLength: 128 }
+        access_token: { type: string, minLength: 1, format: password }
+
     PublicationPlatform:
       type: string
       enum: [instagram]
@@ -1046,11 +1204,14 @@ components:
 
     CreatePublicationRequest:
       type: object
-      required: [platform, asset_id]
+      required: [platform, asset_id, account_id]
       properties:
         platform:
           $ref: '#/components/schemas/PublicationPlatform'
         asset_id:
+          type: string
+          format: uuid
+        account_id:
           type: string
           format: uuid
         caption:
@@ -1059,11 +1220,12 @@ components:
 
     PublicationRecord:
       type: object
-      required: [id, master_content_id, drive_asset_id, platform, status, container_id, media_id, error_code, error_message, created_at, updated_at]
+      required: [id, master_content_id, drive_asset_id, social_account_id, platform, status, container_id, media_id, error_code, error_message, created_at, updated_at]
       properties:
         id: { type: string, format: uuid }
         master_content_id: { type: string, format: uuid }
         drive_asset_id: { type: string, format: uuid }
+        social_account_id: { type: [string, 'null'], format: uuid }
         platform:
           $ref: '#/components/schemas/PublicationPlatform'
         status:
