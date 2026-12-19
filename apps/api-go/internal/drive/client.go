@@ -71,6 +71,7 @@ type VerifiedFileMetadata struct {
 type Service interface {
 	ListVideoFiles(ctx context.Context) ([]VideoFileMetadata, error)
 	GetFileInFolder(ctx context.Context, fileID string) (VerifiedFileMetadata, error)
+	OpenFileMedia(ctx context.Context, fileID string) (io.ReadCloser, int64, error)
 }
 
 type Options struct {
@@ -294,6 +295,67 @@ func (c *Client) GetFileInFolder(ctx context.Context, fileID string) (VerifiedFi
 	}
 
 	return mapDriveAPIFile(fileResp)
+}
+
+// OpenFileMedia memverifikasi bahwa file berada di GOOGLE_DRIVE_FOLDER_ID & bertipe video/*,
+// lalu membuka stream biner langsung dari Drive API (alt=media) tanpa menulis ke disk.
+func (c *Client) OpenFileMedia(ctx context.Context, fileID string) (io.ReadCloser, int64, error) {
+	meta, err := c.GetFileInFolder(ctx, fileID)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	creds, _, err := c.resolveConfigured(ctx)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	accessToken, err := c.getAccessToken(ctx, creds)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	params := url.Values{}
+	params.Set("alt", "media")
+	params.Set("supportsAllDrives", "true")
+
+	endpoint := c.apiBaseURL + "/drive/v3/files/" + url.PathEscape(meta.ID) + "?" + params.Encode()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, 0, ErrDriveUnavailable
+	}
+	req.Header.Set("Authorization", "Bearer "+accessToken)
+
+	// Gunakan salinan client tanpa Timeout tetap 15s agar streaming video besar tidak terputus di tengah;
+	// pembatalan dan batas waktu diatur melalui ctx dari caller.
+	streamClient := *c.httpClient
+	streamClient.Timeout = 0
+
+	resp, err := streamClient.Do(req)
+	if err != nil {
+		logGoogleTransportFailure("download file", err)
+		return nil, 0, ErrDriveUnavailable
+	}
+	if resp.StatusCode == http.StatusNotFound {
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodySize))
+		_ = resp.Body.Close()
+		logGoogleHTTPFailure("download file", resp.StatusCode, errBody)
+		return nil, 0, ErrDriveFileNotFound
+	}
+	if resp.StatusCode != http.StatusOK {
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodySize))
+		_ = resp.Body.Close()
+		logGoogleHTTPFailure("download file", resp.StatusCode, errBody)
+		return nil, 0, ErrDriveUnavailable
+	}
+
+	var sizeBytes int64
+	if meta.SizeBytes != nil && *meta.SizeBytes > 0 {
+		sizeBytes = *meta.SizeBytes
+	} else if resp.ContentLength > 0 {
+		sizeBytes = resp.ContentLength
+	}
+	return resp.Body, sizeBytes, nil
 }
 
 func (c *Client) resolveConfigured(_ context.Context) (*loadedCredentials, string, error) {

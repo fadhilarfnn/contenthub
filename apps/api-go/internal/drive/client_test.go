@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"io"
 	"log"
 	"net/http"
 	"net/http/httptest"
@@ -460,5 +461,113 @@ func TestDriveClientLogsFailureMetadataWithoutSecrets(t *testing.T) {
 		if strings.Contains(logged, mustNotContain) {
 			t.Fatalf("log leaked sensitive value %q:\n%s", mustNotContain, logged)
 		}
+	}
+}
+
+func TestDriveClientOpenFileMediaStreaming(t *testing.T) {
+	const allowedFolderID = "folder_stream_123"
+	const secretToken = "mock-stream-token-xyz"
+	videoPayload := []byte("fake-mp4-binary-stream-payload-0123456789")
+
+	var privKey *rsa.PrivateKey
+	var sawAltMedia atomic.Bool
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /token", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token": secretToken,
+			"expires_in":   3600,
+			"token_type":   "Bearer",
+		})
+	})
+	mux.HandleFunc("GET /drive/v3/files/{id}", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+secretToken {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if r.URL.Query().Get("alt") == "media" {
+			sawAltMedia.Store(true)
+			if r.PathValue("id") != "vid_stream_ok" {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Content-Type", "video/mp4")
+			_, _ = w.Write(videoPayload)
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		switch r.PathValue("id") {
+		case "vid_stream_ok":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":           "vid_stream_ok",
+				"name":         "reel.mp4",
+				"size":         "41",
+				"mimeType":     "video/mp4",
+				"modifiedTime": "2026-12-18T08:00:00Z",
+				"parents":      []string{allowedFolderID},
+				"trashed":      false,
+			})
+		case "vid_outside":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":           "vid_outside",
+				"name":         "outside.mp4",
+				"size":         "10",
+				"mimeType":     "video/mp4",
+				"modifiedTime": "2026-12-18T08:00:00Z",
+				"parents":      []string{"other_folder"},
+				"trashed":      false,
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	var keyPath string
+	privKey, keyPath = writeTempServiceAccountKey(t, srv.URL+"/token")
+	_ = privKey
+
+	client := drive.NewClient(drive.Options{
+		APIBaseURL: srv.URL,
+		Getenv: func(k string) string {
+			switch k {
+			case "GOOGLE_APPLICATION_CREDENTIALS":
+				return keyPath
+			case "GOOGLE_DRIVE_FOLDER_ID":
+				return allowedFolderID
+			default:
+				return ""
+			}
+		},
+	})
+
+	// 1. Happy path streaming
+	stream, sizeBytes, err := client.OpenFileMedia(context.Background(), "vid_stream_ok")
+	if err != nil {
+		t.Fatalf("expected OpenFileMedia success, got %v", err)
+	}
+	defer stream.Close()
+
+	gotBytes, err := io.ReadAll(stream)
+	if err != nil {
+		t.Fatalf("read stream: %v", err)
+	}
+	if !sawAltMedia.Load() {
+		t.Fatalf("expected Drive API request with alt=media")
+	}
+	if !bytes.Equal(gotBytes, videoPayload) {
+		t.Fatalf("stream mismatch: got %q, want %q", gotBytes, videoPayload)
+	}
+	if sizeBytes != int64(len(videoPayload)) {
+		t.Fatalf("expected sizeBytes=%d, got %d", len(videoPayload), sizeBytes)
+	}
+
+	// 2. Outside folder rejected before downloading
+	if _, _, err := client.OpenFileMedia(context.Background(), "vid_outside"); !errors.Is(err, drive.ErrDriveFileOutsideFolder) {
+		t.Fatalf("expected ErrDriveFileOutsideFolder, got %v", err)
 	}
 }
