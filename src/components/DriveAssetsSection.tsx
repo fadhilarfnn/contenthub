@@ -21,6 +21,7 @@ import {
 import type {
   DriveAsset,
   DriveFileMetadata,
+  ManagedSocialAccount,
   PublicationRecord,
 } from '../../apps/web/src/lib/api/openapi.types';
 import {
@@ -29,10 +30,12 @@ import {
   formatDriveAssetError,
   formatFileSizeBytes,
   formatPublicationError,
+  formatSocialAccountError,
   getPublicationStatus,
   linkContentDriveAsset,
   listContentAssets,
   listDriveVideoFiles,
+  listSocialAccounts,
 } from '../lib/api/libraryClient';
 
 const MAX_INSTAGRAM_CAPTION_LENGTH = 2200;
@@ -82,6 +85,10 @@ export const DriveAssetsSection: React.FC<DriveAssetsSectionProps> = ({
 
   // State unggah Instagram Reels per aset
   const [uploadAssetId, setUploadAssetId] = useState<string | null>(null);
+  const [activeAccounts, setActiveAccounts] = useState<ManagedSocialAccount[]>([]);
+  const [loadingAccounts, setLoadingAccounts] = useState<boolean>(false);
+  const [accountsError, setAccountsError] = useState<string | null>(null);
+  const [selectedAccountId, setSelectedAccountId] = useState<string>('');
   const [captionDraft, setCaptionDraft] = useState<string>('');
   const [confirmedLivePost, setConfirmedLivePost] = useState<boolean>(false);
   const [submittingAssetId, setSubmittingAssetId] = useState<string | null>(null);
@@ -248,6 +255,27 @@ export const DriveAssetsSection: React.FC<DriveAssetsSectionProps> = ({
     }
   };
 
+  const loadActiveAccounts = useCallback(async () => {
+    setLoadingAccounts(true);
+    setAccountsError(null);
+    try {
+      const items = await listSocialAccounts();
+      const activeOnly = items.filter((item) => item.status === 'active');
+      setActiveAccounts(activeOnly);
+      setSelectedAccountId((prev) =>
+        activeOnly.some((item) => item.id === prev) ? prev : (activeOnly[0]?.id ?? '')
+      );
+    } catch (err) {
+      setActiveAccounts([]);
+      setSelectedAccountId('');
+      setAccountsError(
+        formatSocialAccountError(err, 'Gagal memuat daftar akun Instagram aktif.')
+      );
+    } finally {
+      setLoadingAccounts(false);
+    }
+  }, []);
+
   const handleOpenUploadForm = (assetId: string): void => {
     setUploadAssetId(assetId);
     setCaptionDraft('');
@@ -257,6 +285,7 @@ export const DriveAssetsSection: React.FC<DriveAssetsSectionProps> = ({
       delete next[assetId];
       return next;
     });
+    void loadActiveAccounts();
   };
 
   const handleCloseUploadForm = (): void => {
@@ -266,7 +295,7 @@ export const DriveAssetsSection: React.FC<DriveAssetsSectionProps> = ({
   };
 
   const handleSubmitInstagramUpload = async (asset: DriveAsset): Promise<void> => {
-    if (!confirmedLivePost) {
+    if (!confirmedLivePost || !selectedAccountId) {
       return;
     }
     setSubmittingAssetId(asset.id);
@@ -281,6 +310,7 @@ export const DriveAssetsSection: React.FC<DriveAssetsSectionProps> = ({
       const created = await createContentPublication(contentId, {
         platform: 'instagram',
         asset_id: asset.id,
+        account_id: selectedAccountId,
         ...(trimmedCaption ? { caption: trimmedCaption } : {}),
       });
       setPublicationsByAsset((prev) => ({ ...prev, [asset.id]: created }));
@@ -495,6 +525,38 @@ export const DriveAssetsSection: React.FC<DriveAssetsSectionProps> = ({
 
                       <div className="space-y-1">
                         <label
+                          htmlFor={`ig-account-${asset.id}`}
+                          className="block text-[11px] font-medium text-slate-800"
+                        >
+                          Akun Instagram Tujuan
+                        </label>
+                        {loadingAccounts ? (
+                          <p className="text-[11px] text-slate-500">Memuat daftar akun aktif...</p>
+                        ) : accountsError ? (
+                          <p className="text-[11px] text-red-800">{accountsError}</p>
+                        ) : activeAccounts.length === 0 ? (
+                          <p className="text-[11px] text-amber-900">
+                            Belum ada akun Instagram aktif. Tambahkan akun terlebih dahulu di tab{' '}
+                            <strong>Akun Sosial</strong>.
+                          </p>
+                        ) : (
+                          <select
+                            id={`ig-account-${asset.id}`}
+                            value={selectedAccountId}
+                            onChange={(e) => setSelectedAccountId(e.target.value)}
+                            className="w-full px-2.5 py-2 text-xs bg-white border border-slate-300 rounded focus:outline-none focus:border-blue-600"
+                          >
+                            {activeAccounts.map((acc) => (
+                              <option key={acc.id} value={acc.id}>
+                                @{acc.display_name} ({acc.external_account_id})
+                              </option>
+                            ))}
+                          </select>
+                        )}
+                      </div>
+
+                      <div className="space-y-1">
+                        <label
                           htmlFor={`ig-caption-${asset.id}`}
                           className="block text-[11px] font-medium text-slate-800"
                         >
@@ -531,7 +593,7 @@ export const DriveAssetsSection: React.FC<DriveAssetsSectionProps> = ({
                         <button
                           type="button"
                           onClick={() => void handleSubmitInstagramUpload(asset)}
-                          disabled={!confirmedLivePost || isSubmittingThis}
+                          disabled={!confirmedLivePost || !selectedAccountId || isSubmittingThis}
                           className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-slate-900 rounded hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap"
                         >
                           {isSubmittingThis ? (

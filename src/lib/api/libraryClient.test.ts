@@ -8,6 +8,7 @@ import {
   formatDriveAssetError,
   formatFileSizeBytes,
   formatPublicationError,
+  formatSocialAccountError,
   isBackendOutageError,
 } from './backendStatus';
 
@@ -153,4 +154,30 @@ test('classifies Instagram publication errors distinctly from global backend out
   );
   assert.equal(isBackendOutageError(activeErr), false);
   assert.match(formatPublicationError(activeErr, 'fallback'), /masih sedang diproses/i);
+});
+
+test('classifies social account errors distinctly from global backend outage', () => {
+  const notCfgInfo = classifyHttpFailure(
+    503,
+    { code: 'SOCIAL_ACCOUNTS_NOT_CONFIGURED', error: 'missing key' },
+    '{"code":"SOCIAL_ACCOUNTS_NOT_CONFIGURED"}'
+  );
+  const notCfgErr = new LibraryApiError(notCfgInfo);
+  assert.equal(notCfgInfo.code, 'HTTP_ERROR');
+  assert.equal(notCfgInfo.serverCode, 'SOCIAL_ACCOUNTS_NOT_CONFIGURED');
+  assert.equal(isBackendOutageError(notCfgErr), false);
+  assert.match(formatSocialAccountError(notCfgErr, 'fallback'), /TOKEN_ENCRYPTION_KEY/i);
+
+  const disabledErr = new LibraryApiError(
+    classifyHttpFailure(409, { code: 'SOCIAL_ACCOUNT_DISABLED', error: 'disabled' }, '{}')
+  );
+  assert.equal(isBackendOutageError(disabledErr), false);
+  assert.match(formatSocialAccountError(disabledErr, 'fallback'), /dinonaktifkan/i);
+  assert.match(formatPublicationError(disabledErr, 'fallback'), /dinonaktifkan/i);
+
+  const dupErr = new LibraryApiError(
+    classifyHttpFailure(409, { code: 'SOCIAL_ACCOUNT_ALREADY_EXISTS', error: 'dup' }, '{}')
+  );
+  assert.equal(isBackendOutageError(dupErr), false);
+  assert.match(formatSocialAccountError(dupErr, 'fallback'), /sudah terdaftar/i);
 });

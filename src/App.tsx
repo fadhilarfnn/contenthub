@@ -14,6 +14,7 @@ import {
   LayoutGrid,
   LogOut,
   ShieldCheck,
+  Users,
 } from 'lucide-react';
 import type {
   AuthConfigResponse,
@@ -24,6 +25,7 @@ import { ContentLibraryWorkbench } from './components/ContentLibraryWorkbench';
 import { DashboardSection } from './components/DashboardSection';
 import { GoogleLoginGate } from './components/GoogleLoginGate';
 import { OverviewSection } from './components/OverviewSection';
+import { SocialAccountsSection } from './components/SocialAccountsSection';
 import { ValidatorWorkbench } from './components/ValidatorWorkbench';
 import { ReferenceIndexSection } from './components/ReferenceIndexSection';
 import { OpenApiExplorerSection } from './components/OpenApiExplorerSection';
@@ -37,6 +39,7 @@ import {
 type ActiveWorkspaceTab =
   | 'dashboard'
   | 'library'
+  | 'accounts'
   | 'validator'
   | 'overview'
   | 'references'
@@ -66,6 +69,14 @@ const WORKSPACE_NAV_ITEMS: NavItem[] = [
     description:
       'Simpan Series dan naskah MasterContent ke PostgreSQL online (DATABASE_URL) melalui API Express TypeScript lalu validasi di server menggunakan WebAssembly packages/dsl-rust.',
     icon: FolderKanban,
+  },
+  {
+    id: 'accounts',
+    label: 'Akun Sosial',
+    breadcrumb: 'Multi-Akun Instagram (AES-256-GCM)',
+    description:
+      'Kelola akun Instagram tujuan unggah Reels. Token divalidasi langsung ke Graph API dan disimpan terenkripsi tanpa pernah dikirim kembali ke browser.',
+    icon: Users,
   },
   {
     id: 'validator',
@@ -301,6 +312,7 @@ export function App(): React.ReactElement {
               onInitialSelectionHandled={() => setPendingContentId(null)}
             />
           )}
+          {activeTab === 'accounts' && <SocialAccountsSection />}
           {activeTab === 'overview' && (
             <OverviewSection onNavigate={(target) => setActiveTab(target)} />
           )}
@@ -311,7 +323,7 @@ export function App(): React.ReactElement {
 
         <footer className="px-6 py-4 border-t border-slate-200 bg-white text-xs text-slate-500 flex flex-wrap items-center justify-between gap-4">
           <span>ContentHub · Vite + React · Go / Express API · Rust DSL · PostgreSQL</span>
-          <span>Kontrak Tunggal: contracts/openapi.yaml v1.4.0 · contracts/dsl-rules/*.json</span>
+          <span>Kontrak Tunggal: contracts/openapi.yaml v1.5.0 · contracts/dsl-rules/*.json</span>
         </footer>
       </div>
     </div>

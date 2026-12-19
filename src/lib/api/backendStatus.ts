@@ -82,6 +82,17 @@ export function classifyHttpFailure(
     };
   }
 
+  if (serverCode === 'SOCIAL_ACCOUNTS_NOT_CONFIGURED') {
+    return {
+      code: 'HTTP_ERROR',
+      status,
+      title: 'Fitur akun sosial media belum dikonfigurasi',
+      message:
+        'Kunci enkripsi TOKEN_ENCRYPTION_KEY belum diatur atau tidak valid (wajib base64 tepat 32 byte).',
+      serverCode,
+    };
+  }
+
   if (serverCode === 'INSTAGRAM_NOT_CONFIGURED' || serverCode === 'INSTAGRAM_UNAVAILABLE') {
     return {
       code: 'HTTP_ERROR',
@@ -125,6 +136,10 @@ export function classifyHttpFailure(
       title = 'Publikasi sedang diproses';
     } else if (serverCode === 'CONTENT_NOT_READY_TO_PUBLISH') {
       title = 'Naskah belum siap diunggah';
+    } else if (serverCode === 'SOCIAL_ACCOUNT_ALREADY_EXISTS') {
+      title = 'Akun sosial media sudah terdaftar';
+    } else if (serverCode === 'SOCIAL_ACCOUNT_DISABLED') {
+      title = 'Akun sosial media nonaktif';
     }
     return {
       code: 'HTTP_ERROR',
@@ -234,8 +249,41 @@ export function formatDriveAssetError(err: unknown, fallbackMessage: string): st
   return err instanceof Error && err.message ? err.message : fallbackMessage;
 }
 
+export function formatSocialAccountError(err: unknown, fallbackMessage: string): string {
+  if (err instanceof LibraryApiError) {
+    if (err.serverCode === 'SOCIAL_ACCOUNTS_NOT_CONFIGURED') {
+      return 'Kunci enkripsi TOKEN_ENCRYPTION_KEY belum dikonfigurasi atau tidak valid (wajib base64 tepat 32 byte).';
+    }
+    if (err.serverCode === 'INSTAGRAM_ACCOUNT_VALIDATION_FAILED') {
+      return err.message || 'Validasi akun Instagram gagal. Periksa ID akun dan token akses.';
+    }
+    if (err.serverCode === 'SOCIAL_ACCOUNT_ALREADY_EXISTS') {
+      return 'Akun Instagram dengan ID tersebut sudah terdaftar.';
+    }
+    if (err.serverCode === 'SOCIAL_ACCOUNT_DISABLED') {
+      return 'Akun sosial media ini sedang dinonaktifkan atau tokennya sudah dihapus.';
+    }
+    if (err.serverCode === 'SOCIAL_ACCOUNT_NOT_FOUND' || err.status === 404) {
+      return 'Akun sosial media tidak ditemukan.';
+    }
+    if (err.message) {
+      return err.message;
+    }
+  }
+  return err instanceof Error && err.message ? err.message : fallbackMessage;
+}
+
 export function formatPublicationError(err: unknown, fallbackMessage: string): string {
   if (err instanceof LibraryApiError) {
+    if (err.serverCode === 'SOCIAL_ACCOUNTS_NOT_CONFIGURED') {
+      return 'Kunci enkripsi TOKEN_ENCRYPTION_KEY belum dikonfigurasi atau tidak valid di server.';
+    }
+    if (err.serverCode === 'SOCIAL_ACCOUNT_DISABLED') {
+      return 'Akun Instagram tujuan sedang dinonaktifkan atau tokennya sudah dihapus.';
+    }
+    if (err.serverCode === 'SOCIAL_ACCOUNT_NOT_FOUND') {
+      return 'Akun Instagram tujuan tidak ditemukan.';
+    }
     if (err.serverCode === 'INSTAGRAM_NOT_CONFIGURED') {
       return 'Integrasi Instagram uji belum dikonfigurasi di server. Atur akun dan token uji terlebih dahulu.';
     }

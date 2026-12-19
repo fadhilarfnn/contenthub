@@ -8,11 +8,13 @@
 import type {
   ContentSeries,
   CreatePublicationRequest,
+  CreateSocialAccountRequest,
   DashboardSummaryResponse,
   DriveAsset,
   DriveAssetRole,
   DriveFileMetadata,
   LinkedDriveAssetResponse,
+  ManagedSocialAccount,
   MasterContent,
   PublicationRecord,
   ValidationRunResult,
@@ -30,6 +32,7 @@ export {
   formatDriveAssetError,
   formatFileSizeBytes,
   formatPublicationError,
+  formatSocialAccountError,
   isBackendOutageError,
 } from './backendStatus';
 export type { BackendErrorCode, BackendFailureInfo } from './backendStatus';
@@ -241,4 +244,27 @@ export async function createContentPublication(
 
 export async function getPublicationStatus(publicationId: string): Promise<PublicationRecord> {
   return requestJson<PublicationRecord>(`/publications/${encodeURIComponent(publicationId)}`);
+}
+
+export async function listSocialAccounts(): Promise<ManagedSocialAccount[]> {
+  const payload = await requestJson<{ data?: ManagedSocialAccount[] }>('/social-accounts');
+  if (!Array.isArray(payload.data)) {
+    throw new LibraryApiError(classifyInvalidJsonResponse(200, JSON.stringify(payload)));
+  }
+  return payload.data;
+}
+
+export async function createSocialAccount(
+  input: CreateSocialAccountRequest
+): Promise<ManagedSocialAccount> {
+  return requestJson<ManagedSocialAccount>('/social-accounts', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+export async function disableSocialAccount(id: string): Promise<ManagedSocialAccount> {
+  return requestJson<ManagedSocialAccount>(`/social-accounts/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
 }
