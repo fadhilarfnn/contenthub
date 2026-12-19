@@ -100,6 +100,17 @@ func main() {
 		warmCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
 		dbMgr.WarmUp(warmCtx)
+
+		cleaned, cleanErr := repo.FailStaleActivePublications(warmCtx, library.StalePublicationThreshold)
+		if cleanErr != nil {
+			if !errors.Is(cleanErr, db.ErrDatabaseUnavailable) {
+				log.Printf("[contenthub-api-go] gagal membersihkan publikasi menggantung saat startup: %s", db.SanitizeDBErrorDetails(cleanErr))
+			}
+			return
+		}
+		if cleaned > 0 {
+			log.Printf("[contenthub-api-go] pembersihan startup: %d publikasi menggantung ditandai failed (%s).", cleaned, library.PublicationErrorCodeInterrupted)
+		}
 	}()
 
 	<-ctx.Done()

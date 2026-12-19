@@ -94,10 +94,19 @@ type fakeSQLPool struct {
 	stored          *storedMasterRow
 	runs            map[string]storedRun
 	assets          map[string]library.DriveAsset
+	publications    []storedPublicationRow
 	recordedUpdates []recordedUpdate
 	txEvents        []string
 	nextRunSeq      int
 	nextAssetSeq    int
+}
+
+type storedPublicationRow struct {
+	id           string
+	status       string
+	errorCode    *string
+	errorMessage *string
+	updatedAt    time.Time
 }
 
 func (p *fakeSQLPool) Query(ctx context.Context, sql string, args ...any) (library.SQLRows, error) {
@@ -140,6 +149,32 @@ func (p *fakeSQLPool) QueryRow(ctx context.Context, sql string, args ...any) lib
 			*dest[13].(**bool) = passedPtr
 			*dest[14].(*time.Time) = p.stored.createdAt
 			*dest[15].(*time.Time) = p.stored.updatedAt
+			return nil
+		}}
+	}
+
+	if strings.Contains(sql, "UPDATE publications") && strings.Contains(sql, "status IN ('queued', 'processing')") {
+		p.recordedUpdates = append(p.recordedUpdates, recordedUpdate{sql: sql, params: args})
+		errCode := args[0].(string)
+		errMsg := args[1].(string)
+		thresholdSec := args[2].(int64)
+		cutoff := time.Now().UTC().Add(-time.Duration(thresholdSec) * time.Second)
+		affected := 0
+		for i := range p.publications {
+			row := &p.publications[i]
+			if (row.status == library.PublicationStatusQueued || row.status == library.PublicationStatusProcessing) &&
+				row.updatedAt.Before(cutoff) {
+				codeCopy := errCode
+				msgCopy := errMsg
+				row.status = library.PublicationStatusFailed
+				row.errorCode = &codeCopy
+				row.errorMessage = &msgCopy
+				row.updatedAt = time.Now().UTC()
+				affected++
+			}
+		}
+		return &fakeSQLRow{scanFn: func(dest ...any) error {
+			*dest[0].(*int) = affected
 			return nil
 		}}
 	}
@@ -706,5 +741,77 @@ func TestRepositoryGetDashboardSummarySingleAggregateQueryAndEmptyState(t *testi
 	}
 	if got := library.DeriveContentProgressStatus(true, true, 1); got != library.StatusSiapUnggah {
 		t.Fatalf("expected siap_unggah when passed with video, got %s", got)
+	}
+}
+
+func TestRepositoryFailStaleActivePublications(t *testing.T) {
+	now := time.Now().UTC()
+	prevCode := "OLD_ERR"
+	prevMsg := "Error lama"
+
+	pool := &fakeSQLPool{
+		t: t,
+		publications: []storedPublicationRow{
+			{id: "pub-stale-queued", status: library.PublicationStatusQueued, updatedAt: now.Add(-20 * time.Minute)},
+			{id: "pub-stale-processing", status: library.PublicationStatusProcessing, updatedAt: now.Add(-16 * time.Minute)},
+			{id: "pub-fresh-processing", status: library.PublicationStatusProcessing, updatedAt: now.Add(-5 * time.Minute)},
+			{id: "pub-old-published", status: library.PublicationStatusPublished, updatedAt: now.Add(-30 * time.Minute)},
+			{id: "pub-old-failed", status: library.PublicationStatusFailed, errorCode: &prevCode, errorMessage: &prevMsg, updatedAt: now.Add(-30 * time.Minute)},
+		},
+	}
+	repo := library.NewRepositoryWithProvider(&fakePoolProvider{pool: pool})
+
+	affected, err := repo.FailStaleActivePublications(context.Background(), library.StalePublicationThreshold)
+	if err != nil {
+		t.Fatalf("FailStaleActivePublications returned unexpected error: %v", err)
+	}
+	if affected != 2 {
+		t.Fatalf("expected 2 affected stale rows, got %d", affected)
+	}
+
+	if len(pool.recordedUpdates) != 1 {
+		t.Fatalf("expected exactly 1 SQL update call, got %d", len(pool.recordedUpdates))
+	}
+	upd := pool.recordedUpdates[0]
+	if !strings.Contains(upd.sql, "WHERE status IN ('queued', 'processing')") ||
+		!strings.Contains(upd.sql, "updated_at < NOW() - ($3::bigint * INTERVAL '1 second')") {
+		t.Fatalf("unexpected stale cleanup SQL: %s", upd.sql)
+	}
+	if upd.params[0] != "INTERRUPTED" {
+		t.Fatalf("expected error_code param INTERRUPTED, got %v", upd.params[0])
+	}
+	if upd.params[1] != "Proses terhenti sebelum selesai. Cek Instagram sebelum mengunggah ulang." {
+		t.Fatalf("expected exact error_message param, got %v", upd.params[1])
+	}
+	if upd.params[2] != int64(900) {
+		t.Fatalf("expected threshold seconds 900, got %v", upd.params[2])
+	}
+
+	// Verify row-level state transitions
+	byID := make(map[string]storedPublicationRow, len(pool.publications))
+	for _, row := range pool.publications {
+		byID[row.id] = row
+	}
+	for _, id := range []string{"pub-stale-queued", "pub-stale-processing"} {
+		row := byID[id]
+		if row.status != library.PublicationStatusFailed {
+			t.Fatalf("expected %s to become failed, got %s", id, row.status)
+		}
+		if row.errorCode == nil || *row.errorCode != "INTERRUPTED" {
+			t.Fatalf("expected %s error_code=INTERRUPTED, got %v", id, row.errorCode)
+		}
+		if row.errorMessage == nil || *row.errorMessage != "Proses terhenti sebelum selesai. Cek Instagram sebelum mengunggah ulang." {
+			t.Fatalf("expected %s exact error_message, got %v", id, row.errorMessage)
+		}
+	}
+	if byID["pub-fresh-processing"].status != library.PublicationStatusProcessing {
+		t.Fatalf("expected fresh processing row to stay processing, got %s", byID["pub-fresh-processing"].status)
+	}
+	if byID["pub-old-published"].status != library.PublicationStatusPublished {
+		t.Fatalf("expected published row to stay published, got %s", byID["pub-old-published"].status)
+	}
+	oldFailed := byID["pub-old-failed"]
+	if oldFailed.status != library.PublicationStatusFailed || oldFailed.errorCode == nil || *oldFailed.errorCode != "OLD_ERR" {
+		t.Fatalf("expected previously failed row to remain untouched, got %+v", oldFailed)
 	}
 }

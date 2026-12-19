@@ -73,6 +73,10 @@ const (
 	PublicationStatusProcessing = "processing"
 	PublicationStatusPublished  = "published"
 	PublicationStatusFailed     = "failed"
+
+	StalePublicationThreshold       = 15 * time.Minute
+	PublicationErrorCodeInterrupted = "INTERRUPTED"
+	PublicationErrorMsgInterrupted  = "Proses terhenti sebelum selesai. Cek Instagram sebelum mengunggah ulang."
 )
 
 type Publication struct {

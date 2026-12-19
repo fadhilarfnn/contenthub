@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/contenthub/monorepo/apps/api-go/internal/db"
 	"github.com/jackc/pgx/v5"
@@ -1271,6 +1272,45 @@ func (r *Repository) UpdatePublicationStatus(ctx context.Context, id string, inp
 		return fmt.Errorf("library.UpdatePublicationStatus: %w", err)
 	}
 	return nil
+}
+
+// FailStaleActivePublications mengubah baris publications berstatus queued/processing
+// yang updated_at-nya lebih tua dari olderThan menjadi failed dengan error_code INTERRUPTED.
+func (r *Repository) FailStaleActivePublications(ctx context.Context, olderThan time.Duration) (int, error) {
+	if olderThan <= 0 {
+		olderThan = StalePublicationThreshold
+	}
+
+	pool, err := r.provider.GetReadyPool(ctx)
+	if err != nil {
+		return 0, err
+	}
+
+	const query = `
+		WITH updated AS (
+			UPDATE publications
+			SET
+				status = 'failed',
+				error_code = $1,
+				error_message = $2,
+				updated_at = NOW()
+			WHERE status IN ('queued', 'processing')
+			  AND updated_at < NOW() - ($3::bigint * INTERVAL '1 second')
+			RETURNING id
+		)
+		SELECT COUNT(*)::int FROM updated
+	`
+	var affected int
+	if err := pool.QueryRow(
+		ctx,
+		query,
+		PublicationErrorCodeInterrupted,
+		PublicationErrorMsgInterrupted,
+		int64(olderThan.Seconds()),
+	).Scan(&affected); err != nil {
+		return 0, fmt.Errorf("library.FailStaleActivePublications: %w", err)
+	}
+	return affected, nil
 }
 
 func scanPublication(scanner SQLRow) (Publication, error) {
