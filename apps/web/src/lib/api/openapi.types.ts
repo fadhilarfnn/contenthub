@@ -118,6 +118,30 @@ export interface LinkedDriveAssetResponse extends DriveAsset {
   content_version: number;
 }
 
+export type PublicationPlatform = 'instagram';
+
+export type PublicationStatus = 'queued' | 'processing' | 'published' | 'failed';
+
+export interface CreatePublicationRequest {
+  platform: PublicationPlatform;
+  asset_id: string;
+  caption?: string;
+}
+
+export interface PublicationRecord {
+  id: string;
+  master_content_id: string;
+  drive_asset_id: string;
+  platform: PublicationPlatform;
+  status: PublicationStatus;
+  container_id: string | null;
+  media_id: string | null;
+  error_code: string | null;
+  error_message: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
 export type DerivedContentStatus = 'draft' | 'perlu_perbaikan' | 'tervalidasi' | 'siap_unggah';
 
 export interface DashboardStatusCounts {
