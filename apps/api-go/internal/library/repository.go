@@ -9,6 +9,7 @@ package library
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -871,6 +872,206 @@ func (r *Repository) LinkContentAsset(
 		DriveAsset:     asset,
 		ContentVersion: newVersion,
 	}, nil
+}
+
+func (r *Repository) GetDashboardSummary(ctx context.Context, workspaceID string) (DashboardSummary, error) {
+	wsID, err := ResolveWorkspaceID(workspaceID)
+	if err != nil {
+		return DashboardSummary{}, err
+	}
+
+	pool, err := r.provider.GetReadyPool(ctx)
+	if err != nil {
+		return DashboardSummary{}, err
+	}
+
+	// Satu query agregat CTE tunggal (tanpa N+1).
+	// Skor validasi hanya diambil dari validation_runs yang dirujuk mc.current_validation_run_id
+	// sehingga skor lama yang sudah tidak berlaku otomatis diabaikan.
+	const query = `
+		WITH video_counts AS (
+			SELECT da.master_content_id, COUNT(*)::int AS video_asset_count
+			FROM drive_assets da
+			JOIN master_contents mc_filter ON mc_filter.id = da.master_content_id
+			WHERE mc_filter.workspace_id = $1::uuid
+			  AND LOWER(da.mime_type) LIKE 'video/%'
+			GROUP BY da.master_content_id
+		),
+		content_enriched AS (
+			SELECT
+				mc.id,
+				mc.series_id,
+				s.name AS series_name,
+				mc.title,
+				mc.content_type,
+				mc.updated_at,
+				CASE WHEN vr.id IS NOT NULL THEN vr.score ELSE NULL END AS active_score,
+				COALESCE(vc.video_asset_count, 0)::int AS video_asset_count,
+				CASE
+					WHEN vr.id IS NULL THEN 'draft'
+					WHEN vr.passed = FALSE THEN 'perlu_perbaikan'
+					WHEN COALESCE(vc.video_asset_count, 0) >= 1 THEN 'siap_unggah'
+					ELSE 'tervalidasi'
+				END AS derived_status
+			FROM master_contents mc
+			LEFT JOIN series s ON s.id = mc.series_id
+			LEFT JOIN validation_runs vr ON vr.id = mc.current_validation_run_id
+			LEFT JOIN video_counts vc ON vc.master_content_id = mc.id
+			WHERE mc.workspace_id = $1::uuid
+		),
+		totals AS (
+			SELECT
+				COUNT(*)::int AS total_contents,
+				COUNT(*) FILTER (WHERE derived_status = 'draft')::int AS draft_count,
+				COUNT(*) FILTER (WHERE derived_status = 'perlu_perbaikan')::int AS perlu_perbaikan_count,
+				COUNT(*) FILTER (WHERE derived_status = 'tervalidasi')::int AS tervalidasi_count,
+				COUNT(*) FILTER (WHERE derived_status = 'siap_unggah')::int AS siap_unggah_count,
+				COUNT(active_score)::int AS active_validated_count,
+				CASE
+					WHEN COUNT(active_score) > 0 THEN ROUND(AVG(active_score)::numeric, 1)::float8
+					ELSE NULL
+				END AS average_validation_score
+			FROM content_enriched
+		),
+		series_rows AS (
+			SELECT
+				s.id::text AS series_id,
+				s.name AS series_name,
+				COUNT(ce.id)::int AS total_contents,
+				COUNT(ce.id) FILTER (WHERE ce.derived_status = 'draft')::int AS draft_count,
+				COUNT(ce.id) FILTER (WHERE ce.derived_status = 'perlu_perbaikan')::int AS perlu_perbaikan_count,
+				COUNT(ce.id) FILTER (WHERE ce.derived_status = 'tervalidasi')::int AS tervalidasi_count,
+				COUNT(ce.id) FILTER (WHERE ce.derived_status = 'siap_unggah')::int AS siap_unggah_count,
+				0 AS sort_group
+			FROM series s
+			LEFT JOIN content_enriched ce ON ce.series_id = s.id
+			WHERE s.workspace_id = $1::uuid
+			GROUP BY s.id, s.name
+			UNION ALL
+			SELECT
+				NULL::text AS series_id,
+				'Tanpa Seri' AS series_name,
+				COUNT(*)::int AS total_contents,
+				COUNT(*) FILTER (WHERE derived_status = 'draft')::int AS draft_count,
+				COUNT(*) FILTER (WHERE derived_status = 'perlu_perbaikan')::int AS perlu_perbaikan_count,
+				COUNT(*) FILTER (WHERE derived_status = 'tervalidasi')::int AS tervalidasi_count,
+				COUNT(*) FILTER (WHERE derived_status = 'siap_unggah')::int AS siap_unggah_count,
+				1 AS sort_group
+			FROM content_enriched
+			WHERE series_id IS NULL
+			HAVING COUNT(*) > 0
+		),
+		series_json AS (
+			SELECT COALESCE(
+				json_agg(
+					json_build_object(
+						'series_id', series_id,
+						'series_name', series_name,
+						'total_contents', total_contents,
+						'status_counts', json_build_object(
+							'draft', draft_count,
+							'perlu_perbaikan', perlu_perbaikan_count,
+							'tervalidasi', tervalidasi_count,
+							'siap_unggah', siap_unggah_count
+						)
+					)
+					ORDER BY sort_group ASC, total_contents DESC, series_name ASC
+				),
+				'[]'::json
+			)::text AS payload
+			FROM series_rows
+		),
+		recent_rows AS (
+			SELECT
+				id::text AS id,
+				title,
+				series_id::text AS series_id,
+				series_name,
+				content_type,
+				derived_status,
+				active_score AS latest_validation_score,
+				video_asset_count,
+				updated_at
+			FROM content_enriched
+			ORDER BY updated_at DESC, id DESC
+			LIMIT 5
+		),
+		recent_json AS (
+			SELECT COALESCE(
+				json_agg(
+					json_build_object(
+						'id', id,
+						'title', title,
+						'series_id', series_id,
+						'series_name', series_name,
+						'content_type', content_type,
+						'derived_status', derived_status,
+						'latest_validation_score', latest_validation_score,
+						'video_asset_count', video_asset_count,
+						'updated_at', updated_at
+					)
+					ORDER BY updated_at DESC, id DESC
+				),
+				'[]'::json
+			)::text AS payload
+			FROM recent_rows
+		)
+		SELECT
+			t.total_contents,
+			t.draft_count,
+			t.perlu_perbaikan_count,
+			t.tervalidasi_count,
+			t.siap_unggah_count,
+			t.active_validated_count,
+			t.average_validation_score,
+			sj.payload,
+			rj.payload
+		FROM totals t
+		CROSS JOIN series_json sj
+		CROSS JOIN recent_json rj
+	`
+
+	summary := DashboardSummary{
+		WorkspaceID:    wsID,
+		BySeries:       []DashboardSeriesSummary{},
+		RecentContents: []DashboardRecentContent{},
+	}
+	var seriesPayload string
+	var recentPayload string
+
+	if err := pool.QueryRow(ctx, query, wsID).Scan(
+		&summary.TotalContents,
+		&summary.StatusCounts.Draft,
+		&summary.StatusCounts.PerluPerbaikan,
+		&summary.StatusCounts.Tervalidasi,
+		&summary.StatusCounts.SiapUnggah,
+		&summary.ActiveValidatedCount,
+		&summary.AverageValidationScore,
+		&seriesPayload,
+		&recentPayload,
+	); err != nil {
+		return DashboardSummary{}, fmt.Errorf("library.GetDashboardSummary: %w", err)
+	}
+
+	if strings.TrimSpace(seriesPayload) != "" {
+		if err := json.Unmarshal([]byte(seriesPayload), &summary.BySeries); err != nil {
+			return DashboardSummary{}, fmt.Errorf("library.GetDashboardSummary.DecodeSeries: %w", err)
+		}
+	}
+	if summary.BySeries == nil {
+		summary.BySeries = []DashboardSeriesSummary{}
+	}
+
+	if strings.TrimSpace(recentPayload) != "" {
+		if err := json.Unmarshal([]byte(recentPayload), &summary.RecentContents); err != nil {
+			return DashboardSummary{}, fmt.Errorf("library.GetDashboardSummary.DecodeRecent: %w", err)
+		}
+	}
+	if summary.RecentContents == nil {
+		summary.RecentContents = []DashboardRecentContent{}
+	}
+
+	return summary, nil
 }
 
 func scanMasterContent(scanner SQLRow) (MasterContent, error) {

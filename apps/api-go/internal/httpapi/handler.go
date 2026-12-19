@@ -76,6 +76,7 @@ func NewRouter(
 
 	// Semua endpoint /api/v1/* wajib login (401) dan mutasi dilindungi CSRF (403)
 	v1Mux := http.NewServeMux()
+	v1Mux.HandleFunc("GET /api/v1/dashboard/summary", h.handleGetDashboardSummary)
 	v1Mux.HandleFunc("GET /api/v1/series", h.handleListSeries)
 	v1Mux.HandleFunc("POST /api/v1/series", h.handleCreateSeries)
 	v1Mux.HandleFunc("GET /api/v1/contents", h.handleListContents)
@@ -121,7 +122,7 @@ func (h *Handler) handleHealth(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
 			"service":   "contenthub-api-go",
-			"version":   "1.2.0",
+			"version":   "1.3.0",
 			"status":    "degraded",
 			"database":  "unreachable",
 			"validator": "rust-cli",
@@ -133,7 +134,7 @@ func (h *Handler) handleHealth(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]string{
 		"service":   "contenthub-api-go",
-		"version":   "1.2.0",
+		"version":   "1.3.0",
 		"status":    "ok",
 		"database":  "ok",
 		"validator": "rust-cli",
@@ -252,6 +253,21 @@ func (h *Handler) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Set-Cookie", auth.BuildClearSessionCookieHeader())
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (h *Handler) handleGetDashboardSummary(w http.ResponseWriter, r *http.Request) {
+	wsID, err := library.ResolveWorkspaceID(r.URL.Query().Get("workspace_id"))
+	if err != nil {
+		handleRouteError(w, err, "Gagal memuat ringkasan progres dashboard")
+		return
+	}
+
+	summary, err := h.repo.GetDashboardSummary(r.Context(), wsID)
+	if err != nil {
+		handleRouteError(w, err, "Gagal memuat ringkasan progres dashboard")
+		return
+	}
+	writeJSON(w, http.StatusOK, summary)
 }
 
 func (h *Handler) handleListSeries(w http.ResponseWriter, r *http.Request) {

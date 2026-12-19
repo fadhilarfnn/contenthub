@@ -576,3 +576,135 @@ func TestRepositoryLinkContentAssetOptimisticLocking(t *testing.T) {
 		t.Fatalf("expected drive_file_1 saved after commit")
 	}
 }
+
+type singleQueryCapturePool struct {
+	t             *testing.T
+	queryRowCalls int
+	queryCalls    int
+	lastSQL       string
+	lastArgs      []any
+	seriesJSON    string
+	recentJSON    string
+	total         int
+	draft         int
+	perlu         int
+	tervalidasi   int
+	siap          int
+	activeCount   int
+	avgScore      *float64
+}
+
+func (p *singleQueryCapturePool) Query(ctx context.Context, sql string, args ...any) (library.SQLRows, error) {
+	p.queryCalls++
+	return nil, fmt.Errorf("unexpected Query call: %s", sql)
+}
+
+func (p *singleQueryCapturePool) QueryRow(ctx context.Context, sql string, args ...any) library.SQLRow {
+	p.queryRowCalls++
+	p.lastSQL = sql
+	p.lastArgs = args
+	return &fakeSQLRow{scanFn: func(dest ...any) error {
+		*dest[0].(*int) = p.total
+		*dest[1].(*int) = p.draft
+		*dest[2].(*int) = p.perlu
+		*dest[3].(*int) = p.tervalidasi
+		*dest[4].(*int) = p.siap
+		*dest[5].(*int) = p.activeCount
+		*dest[6].(**float64) = p.avgScore
+		*dest[7].(*string) = p.seriesJSON
+		*dest[8].(*string) = p.recentJSON
+		return nil
+	}}
+}
+
+func (p *singleQueryCapturePool) Begin(ctx context.Context) (library.SQLTx, error) {
+	return nil, errors.New("unexpected Begin call in read-only dashboard summary")
+}
+
+type captureProvider struct {
+	pool *singleQueryCapturePool
+}
+
+func (c *captureProvider) Ping(ctx context.Context) error { return nil }
+func (c *captureProvider) GetReadyPool(ctx context.Context) (library.SQLPool, error) {
+	return c.pool, nil
+}
+
+func TestRepositoryGetDashboardSummarySingleAggregateQueryAndEmptyState(t *testing.T) {
+	// 1. Data kosong -> tidak error, avg nil, slice non-nil []
+	emptyPool := &singleQueryCapturePool{
+		t:          t,
+		seriesJSON: "[]",
+		recentJSON: "[]",
+	}
+	repo := library.NewRepositoryWithProvider(&captureProvider{pool: emptyPool})
+
+	summary, err := repo.GetDashboardSummary(context.Background(), "")
+	if err != nil {
+		t.Fatalf("expected empty dashboard summary to succeed, got %v", err)
+	}
+	if emptyPool.queryRowCalls != 1 || emptyPool.queryCalls != 0 {
+		t.Fatalf("expected exactly 1 QueryRow and 0 Query calls, got QueryRow=%d Query=%d", emptyPool.queryRowCalls, emptyPool.queryCalls)
+	}
+	if !strings.Contains(emptyPool.lastSQL, "mc.current_validation_run_id") {
+		t.Fatalf("expected SQL to join strictly on mc.current_validation_run_id")
+	}
+	if !strings.Contains(emptyPool.lastSQL, "LOWER(da.mime_type) LIKE 'video/%'") {
+		t.Fatalf("expected SQL to count only video/* assets")
+	}
+	if summary.WorkspaceID != library.DefaultWorkspaceID || summary.TotalContents != 0 || summary.AverageValidationScore != nil {
+		t.Fatalf("unexpected empty summary: %+v", summary)
+	}
+	if summary.BySeries == nil || len(summary.BySeries) != 0 {
+		t.Fatalf("expected non-nil empty by_series, got %#v", summary.BySeries)
+	}
+	if summary.RecentContents == nil || len(summary.RecentContents) != 0 {
+		t.Fatalf("expected non-nil empty recent_contents, got %#v", summary.RecentContents)
+	}
+
+	// 2. Populated aggregate decoding
+	avg := 82.5
+	popPool := &singleQueryCapturePool{
+		t:           t,
+		total:       4,
+		draft:       1,
+		perlu:       1,
+		tervalidasi: 1,
+		siap:        1,
+		activeCount: 3,
+		avgScore:    &avg,
+		seriesJSON:  `[{"series_id":null,"series_name":"Tanpa Seri","total_contents":1,"status_counts":{"draft":1,"perlu_perbaikan":0,"tervalidasi":0,"siap_unggah":0}}]`,
+		recentJSON:  `[{"id":"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa","title":"Episode Final","series_id":null,"series_name":null,"content_type":"education","derived_status":"siap_unggah","latest_validation_score":100,"video_asset_count":1,"updated_at":"2026-12-19T04:00:00Z"}]`,
+	}
+	popRepo := library.NewRepositoryWithProvider(&captureProvider{pool: popPool})
+	popSummary, err := popRepo.GetDashboardSummary(context.Background(), library.DefaultWorkspaceID)
+	if err != nil {
+		t.Fatalf("expected populated dashboard summary to succeed, got %v", err)
+	}
+	if popPool.queryRowCalls != 1 {
+		t.Fatalf("expected single aggregate query, got %d calls", popPool.queryRowCalls)
+	}
+	if popSummary.AverageValidationScore == nil || *popSummary.AverageValidationScore != 82.5 {
+		t.Fatalf("unexpected average score: %v", popSummary.AverageValidationScore)
+	}
+	if len(popSummary.BySeries) != 1 || popSummary.BySeries[0].SeriesName != "Tanpa Seri" {
+		t.Fatalf("unexpected by_series: %+v", popSummary.BySeries)
+	}
+	if len(popSummary.RecentContents) != 1 || popSummary.RecentContents[0].DerivedStatus != library.StatusSiapUnggah {
+		t.Fatalf("unexpected recent_contents: %+v", popSummary.RecentContents)
+	}
+
+	// 3. Domain status helper checks
+	if got := library.DeriveContentProgressStatus(false, false, 2); got != library.StatusDraft {
+		t.Fatalf("expected draft when no active validation, got %s", got)
+	}
+	if got := library.DeriveContentProgressStatus(true, false, 1); got != library.StatusPerluPerbaikan {
+		t.Fatalf("expected perlu_perbaikan when validation failed, got %s", got)
+	}
+	if got := library.DeriveContentProgressStatus(true, true, 0); got != library.StatusTervalidasi {
+		t.Fatalf("expected tervalidasi when passed without video, got %s", got)
+	}
+	if got := library.DeriveContentProgressStatus(true, true, 1); got != library.StatusSiapUnggah {
+		t.Fatalf("expected siap_unggah when passed with video, got %s", got)
+	}
+}

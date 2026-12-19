@@ -13,8 +13,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -467,6 +469,137 @@ func (s *inMemoryLibraryStore) LinkContentAsset(
 		DriveAsset:     saved,
 		ContentVersion: current.Version,
 	}, nil
+}
+
+func (s *inMemoryLibraryStore) GetDashboardSummary(ctx context.Context, workspaceID string) (library.DashboardSummary, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.ensureAvailable(); err != nil {
+		return library.DashboardSummary{}, err
+	}
+
+	summary := library.DashboardSummary{
+		WorkspaceID:    workspaceID,
+		BySeries:       []library.DashboardSeriesSummary{},
+		RecentContents: []library.DashboardRecentContent{},
+	}
+
+	seriesBuckets := make(map[string]*library.DashboardSeriesSummary)
+	for _, sID := range s.seriesOrder {
+		ser := s.series[sID]
+		if ser.WorkspaceID != workspaceID {
+			continue
+		}
+		idCopy := ser.ID
+		bucket := &library.DashboardSeriesSummary{
+			SeriesID:   &idCopy,
+			SeriesName: ser.Name,
+		}
+		seriesBuckets[ser.ID] = bucket
+	}
+	var noSeriesBucket *library.DashboardSeriesSummary
+
+	var scoreSum int
+	var recent []library.DashboardRecentContent
+
+	addStatus := func(counts *library.DashboardStatusCounts, status string) {
+		switch status {
+		case library.StatusDraft:
+			counts.Draft++
+		case library.StatusPerluPerbaikan:
+			counts.PerluPerbaikan++
+		case library.StatusTervalidasi:
+			counts.Tervalidasi++
+		case library.StatusSiapUnggah:
+			counts.SiapUnggah++
+		}
+	}
+
+	for _, cID := range s.contentOrder {
+		item := s.contents[cID]
+		if item.WorkspaceID != workspaceID {
+			continue
+		}
+		hasActiveValidation := item.LatestValidationScore != nil && item.LatestValidationPassed != nil
+		activePassed := hasActiveValidation && *item.LatestValidationPassed
+
+		videoCount := 0
+		for _, a := range s.assets[item.ID] {
+			if strings.HasPrefix(strings.ToLower(strings.TrimSpace(a.MimeType)), "video/") {
+				videoCount++
+			}
+		}
+
+		derived := library.DeriveContentProgressStatus(hasActiveValidation, activePassed, videoCount)
+		summary.TotalContents++
+		addStatus(&summary.StatusCounts, derived)
+
+		if hasActiveValidation {
+			summary.ActiveValidatedCount++
+			scoreSum += *item.LatestValidationScore
+		}
+
+		if item.SeriesID != nil {
+			if bucket, ok := seriesBuckets[*item.SeriesID]; ok {
+				bucket.TotalContents++
+				addStatus(&bucket.StatusCounts, derived)
+			}
+		} else {
+			if noSeriesBucket == nil {
+				noSeriesBucket = &library.DashboardSeriesSummary{
+					SeriesID:   nil,
+					SeriesName: "Tanpa Seri",
+				}
+			}
+			noSeriesBucket.TotalContents++
+			addStatus(&noSeriesBucket.StatusCounts, derived)
+		}
+
+		recent = append(recent, library.DashboardRecentContent{
+			ID:                    item.ID,
+			Title:                 item.Title,
+			SeriesID:              item.SeriesID,
+			SeriesName:            item.SeriesName,
+			ContentType:           item.ContentType,
+			DerivedStatus:         derived,
+			LatestValidationScore: item.LatestValidationScore,
+			VideoAssetCount:       videoCount,
+			UpdatedAt:             item.UpdatedAt,
+		})
+	}
+
+	if summary.ActiveValidatedCount > 0 {
+		avg := math.Round((float64(scoreSum)/float64(summary.ActiveValidatedCount))*10) / 10
+		summary.AverageValidationScore = &avg
+	}
+
+	for _, bucket := range seriesBuckets {
+		summary.BySeries = append(summary.BySeries, *bucket)
+	}
+	sort.Slice(summary.BySeries, func(i, j int) bool {
+		if summary.BySeries[i].TotalContents != summary.BySeries[j].TotalContents {
+			return summary.BySeries[i].TotalContents > summary.BySeries[j].TotalContents
+		}
+		return summary.BySeries[i].SeriesName < summary.BySeries[j].SeriesName
+	})
+	if noSeriesBucket != nil {
+		summary.BySeries = append(summary.BySeries, *noSeriesBucket)
+	}
+
+	sort.Slice(recent, func(i, j int) bool {
+		if !recent[i].UpdatedAt.Equal(recent[j].UpdatedAt) {
+			return recent[i].UpdatedAt.After(recent[j].UpdatedAt)
+		}
+		return recent[i].ID > recent[j].ID
+	})
+	if len(recent) > 5 {
+		recent = recent[:5]
+	}
+	if recent != nil {
+		summary.RecentContents = recent
+	}
+
+	return summary, nil
 }
 
 type stubTokenVerifier struct {

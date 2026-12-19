@@ -56,6 +56,65 @@ type Store interface {
 	ListValidationRuns(ctx context.Context, contentID string) ([]ValidationRunResult, error)
 	ListContentAssets(ctx context.Context, contentID string) ([]DriveAsset, error)
 	LinkContentAsset(ctx context.Context, contentID string, input LinkDriveAssetInput, expectedVersion int) (LinkedDriveAssetResponse, error)
+	GetDashboardSummary(ctx context.Context, workspaceID string) (DashboardSummary, error)
+}
+
+const (
+	StatusDraft          = "draft"
+	StatusPerluPerbaikan = "perlu_perbaikan"
+	StatusTervalidasi    = "tervalidasi"
+	StatusSiapUnggah     = "siap_unggah"
+)
+
+type DashboardStatusCounts struct {
+	Draft          int `json:"draft"`
+	PerluPerbaikan int `json:"perlu_perbaikan"`
+	Tervalidasi    int `json:"tervalidasi"`
+	SiapUnggah     int `json:"siap_unggah"`
+}
+
+type DashboardSeriesSummary struct {
+	SeriesID      *string               `json:"series_id"`
+	SeriesName    string                `json:"series_name"`
+	TotalContents int                   `json:"total_contents"`
+	StatusCounts  DashboardStatusCounts `json:"status_counts"`
+}
+
+type DashboardRecentContent struct {
+	ID                    string    `json:"id"`
+	Title                 string    `json:"title"`
+	SeriesID              *string   `json:"series_id"`
+	SeriesName            *string   `json:"series_name"`
+	ContentType           string    `json:"content_type"`
+	DerivedStatus         string    `json:"derived_status"`
+	LatestValidationScore *int      `json:"latest_validation_score"`
+	VideoAssetCount       int       `json:"video_asset_count"`
+	UpdatedAt             time.Time `json:"updated_at"`
+}
+
+type DashboardSummary struct {
+	WorkspaceID            string                   `json:"workspace_id"`
+	TotalContents          int                      `json:"total_contents"`
+	StatusCounts           DashboardStatusCounts    `json:"status_counts"`
+	ActiveValidatedCount   int                      `json:"active_validated_count"`
+	AverageValidationScore *float64                 `json:"average_validation_score"`
+	BySeries               []DashboardSeriesSummary `json:"by_series"`
+	RecentContents         []DashboardRecentContent `json:"recent_contents"`
+}
+
+// DeriveContentProgressStatus menurunkan status progres konten dari validasi aktif
+// dan jumlah aset video Drive (lihat docs/dashboard-progress-status.md).
+func DeriveContentProgressStatus(hasActiveValidation bool, activePassed bool, videoAssetCount int) string {
+	if !hasActiveValidation {
+		return StatusDraft
+	}
+	if !activePassed {
+		return StatusPerluPerbaikan
+	}
+	if videoAssetCount >= 1 {
+		return StatusSiapUnggah
+	}
+	return StatusTervalidasi
 }
 
 type DriveAsset struct {
