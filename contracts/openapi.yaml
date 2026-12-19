@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: ContentHub Core API
-  version: 1.2.0
+  version: 1.3.0
   summary: Single Source of Truth REST Contract for ContentHub (Express TypeScript API <-> Vite + React Web Client)
   description: >-
     Kontrak OpenAPI tunggal sesuai Bagian 2 AGENT.md. Backend aktif berjalan di Express (TypeScript) pada port 3000
@@ -342,6 +342,41 @@ paths:
                 $ref: '#/components/schemas/MasterContent'
         '409':
           description: Konflik versi (optimistic locking) — naskah sudah diubah orang lain sehingga tidak ada data yang diubah
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /dashboard/summary:
+    get:
+      tags: [Library]
+      operationId: getDashboardSummary
+      summary: Ambil ringkasan progres konten read-only (total, hitungan 4 status turunan, per seri, 5 terakhir diubah, & rata-rata skor validasi aktif) dalam satu query agregat
+      security:
+        - SessionCookie: []
+      parameters:
+        - $ref: '#/components/parameters/WorkspaceIdQuery'
+      responses:
+        '200':
+          description: Ringkasan progres konten workspace (data kosong mengembalikan hitungan 0, rata-rata skor null, dan array kosong)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DashboardSummaryResponse'
+        '400':
+          description: Parameter workspace_id tidak valid
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Pengguna belum terautentikasi
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: Database PostgreSQL tidak dapat dijangkau (DATABASE_UNAVAILABLE)
           content:
             application/json:
               schema:
@@ -899,6 +934,64 @@ components:
           required: [content_version]
           properties:
             content_version: { type: integer, minimum: 1 }
+
+    DerivedContentStatus:
+      type: string
+      enum: [draft, perlu_perbaikan, tervalidasi, siap_unggah]
+
+    DashboardStatusCounts:
+      type: object
+      required: [draft, perlu_perbaikan, tervalidasi, siap_unggah]
+      properties:
+        draft: { type: integer, minimum: 0 }
+        perlu_perbaikan: { type: integer, minimum: 0 }
+        tervalidasi: { type: integer, minimum: 0 }
+        siap_unggah: { type: integer, minimum: 0 }
+
+    DashboardSeriesSummary:
+      type: object
+      required: [series_id, series_name, total_contents, status_counts]
+      properties:
+        series_id: { type: [string, 'null'], format: uuid }
+        series_name: { type: string }
+        total_contents: { type: integer, minimum: 0 }
+        status_counts:
+          $ref: '#/components/schemas/DashboardStatusCounts'
+
+    DashboardRecentContent:
+      type: object
+      required: [id, title, series_id, series_name, content_type, derived_status, latest_validation_score, video_asset_count, updated_at]
+      properties:
+        id: { type: string, format: uuid }
+        title: { type: string }
+        series_id: { type: [string, 'null'], format: uuid }
+        series_name: { type: [string, 'null'] }
+        content_type: { type: string, enum: [education, general, viral] }
+        derived_status:
+          $ref: '#/components/schemas/DerivedContentStatus'
+        latest_validation_score: { type: [integer, 'null'] }
+        video_asset_count: { type: integer, minimum: 0 }
+        updated_at: { type: string, format: date-time }
+
+    DashboardSummaryResponse:
+      type: object
+      required: [workspace_id, total_contents, status_counts, active_validated_count, average_validation_score, by_series, recent_contents]
+      properties:
+        workspace_id: { type: string, format: uuid }
+        total_contents: { type: integer, minimum: 0 }
+        status_counts:
+          $ref: '#/components/schemas/DashboardStatusCounts'
+        active_validated_count: { type: integer, minimum: 0 }
+        average_validation_score: { type: [number, 'null'] }
+        by_series:
+          type: array
+          items:
+            $ref: '#/components/schemas/DashboardSeriesSummary'
+        recent_contents:
+          type: array
+          maxItems: 5
+          items:
+            $ref: '#/components/schemas/DashboardRecentContent'
 
     ParseDiagnostic:
       type: object

@@ -118,6 +118,44 @@ export interface LinkedDriveAssetResponse extends DriveAsset {
   content_version: number;
 }
 
+export type DerivedContentStatus = 'draft' | 'perlu_perbaikan' | 'tervalidasi' | 'siap_unggah';
+
+export interface DashboardStatusCounts {
+  draft: number;
+  perlu_perbaikan: number;
+  tervalidasi: number;
+  siap_unggah: number;
+}
+
+export interface DashboardSeriesSummary {
+  series_id: string | null;
+  series_name: string;
+  total_contents: number;
+  status_counts: DashboardStatusCounts;
+}
+
+export interface DashboardRecentContent {
+  id: string;
+  title: string;
+  series_id: string | null;
+  series_name: string | null;
+  content_type: 'education' | 'general' | 'viral';
+  derived_status: DerivedContentStatus;
+  latest_validation_score: number | null;
+  video_asset_count: number;
+  updated_at: string;
+}
+
+export interface DashboardSummaryResponse {
+  workspace_id: string;
+  total_contents: number;
+  status_counts: DashboardStatusCounts;
+  active_validated_count: number;
+  average_validation_score: number | null;
+  by_series: DashboardSeriesSummary[];
+  recent_contents: DashboardRecentContent[];
+}
+
 export interface ParseDiagnostic {
   code: string;
   line_number: number;
