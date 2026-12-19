@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -38,6 +39,7 @@ const (
 	jwtGrantType       = "urn:ietf:params:oauth:grant-type:jwt-bearer"
 	googleFolderMime   = "application/vnd.google-apps.folder"
 	maxAPIResponseSize = 2 << 20 // 2 MiB
+	maxErrorBodySize   = 64 << 10
 	maxKeyFileSize     = 1 << 20 // 1 MiB
 )
 
@@ -171,19 +173,20 @@ func (c *Client) ListVideoFiles(ctx context.Context) ([]VideoFileMetadata, error
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
+		logGoogleTransportFailure("list files", err)
 		return nil, ErrDriveUnavailable
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		return nil, ErrDriveUnavailable
-	}
 	if resp.StatusCode != http.StatusOK {
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodySize))
+		logGoogleHTTPFailure("list files", resp.StatusCode, errBody)
 		return nil, ErrDriveUnavailable
 	}
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxAPIResponseSize))
 	if err != nil {
+		log.Printf("[contenthub-drive] google request failed: step=list files http_status=%d read_error=%v", resp.StatusCode, err)
 		return nil, ErrDriveUnavailable
 	}
 
@@ -191,6 +194,7 @@ func (c *Client) ListVideoFiles(ctx context.Context) ([]VideoFileMetadata, error
 		Files []driveAPIFile `json:"files"`
 	}
 	if err := json.Unmarshal(body, &payload); err != nil {
+		log.Printf("[contenthub-drive] google request failed: step=list files http_status=%d error_status=%q reasons=[]", resp.StatusCode, "invalid_json")
 		return nil, ErrDriveUnavailable
 	}
 
@@ -241,24 +245,31 @@ func (c *Client) GetFileInFolder(ctx context.Context, fileID string) (VerifiedFi
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
+		logGoogleTransportFailure("get file", err)
 		return VerifiedFileMetadata{}, ErrDriveUnavailable
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusNotFound {
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodySize))
+		logGoogleHTTPFailure("get file", resp.StatusCode, errBody)
 		return VerifiedFileMetadata{}, ErrDriveFileNotFound
 	}
 	if resp.StatusCode != http.StatusOK {
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodySize))
+		logGoogleHTTPFailure("get file", resp.StatusCode, errBody)
 		return VerifiedFileMetadata{}, ErrDriveUnavailable
 	}
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxAPIResponseSize))
 	if err != nil {
+		log.Printf("[contenthub-drive] google request failed: step=get file http_status=%d read_error=%v", resp.StatusCode, err)
 		return VerifiedFileMetadata{}, ErrDriveUnavailable
 	}
 
 	var fileResp driveAPIFile
 	if err := json.Unmarshal(body, &fileResp); err != nil {
+		log.Printf("[contenthub-drive] google request failed: step=get file http_status=%d error_status=%q reasons=[]", resp.StatusCode, "invalid_json")
 		return VerifiedFileMetadata{}, ErrDriveUnavailable
 	}
 
@@ -379,16 +390,20 @@ func (c *Client) getAccessToken(ctx context.Context, creds *loadedCredentials) (
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
+		logGoogleTransportFailure("token", err)
 		return "", ErrDriveUnavailable
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodySize))
+		logGoogleHTTPFailure("token", resp.StatusCode, errBody)
 		return "", ErrDriveUnavailable
 	}
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxAPIResponseSize))
 	if err != nil {
+		log.Printf("[contenthub-drive] google request failed: step=token http_status=%d read_error=%v", resp.StatusCode, err)
 		return "", ErrDriveUnavailable
 	}
 
@@ -397,6 +412,7 @@ func (c *Client) getAccessToken(ctx context.Context, creds *loadedCredentials) (
 		ExpiresIn   int64  `json:"expires_in"`
 	}
 	if err := json.Unmarshal(body, &tokResp); err != nil || strings.TrimSpace(tokResp.AccessToken) == "" {
+		log.Printf("[contenthub-drive] google request failed: step=token http_status=%d error_status=%q reasons=[]", resp.StatusCode, "invalid_token_response")
 		return "", ErrDriveUnavailable
 	}
 
@@ -530,4 +546,62 @@ func mapDriveAPIFile(f driveAPIFile) (VerifiedFileMetadata, error) {
 func escapeDriveQueryLiteral(raw string) string {
 	s := strings.ReplaceAll(raw, `\`, `\\`)
 	return strings.ReplaceAll(s, `'`, `\'`)
+}
+
+func parseGoogleErrorSummary(body []byte) (string, []string) {
+	if len(body) == 0 {
+		return "", nil
+	}
+	var envelope struct {
+		Error json.RawMessage `json:"error"`
+	}
+	if err := json.Unmarshal(body, &envelope); err != nil || len(envelope.Error) == 0 {
+		return "", nil
+	}
+
+	// OAuth2 token endpoint mengembalikan {"error":"invalid_grant","error_description":"..."}
+	var oauthErrCode string
+	if err := json.Unmarshal(envelope.Error, &oauthErrCode); err == nil {
+		return strings.TrimSpace(oauthErrCode), nil
+	}
+
+	// Drive API v3 mengembalikan {"error":{"status":"...","errors":[{"reason":"..."}]}}
+	// Sengaja tidak mengambil error.message karena berpotensi memantulkan ID folder atau email.
+	var apiErr struct {
+		Status string `json:"status"`
+		Errors []struct {
+			Reason string `json:"reason"`
+		} `json:"errors"`
+	}
+	if err := json.Unmarshal(envelope.Error, &apiErr); err != nil {
+		return "", nil
+	}
+	var reasons []string
+	for _, item := range apiErr.Errors {
+		if r := strings.TrimSpace(item.Reason); r != "" {
+			reasons = append(reasons, r)
+		}
+	}
+	return strings.TrimSpace(apiErr.Status), reasons
+}
+
+func logGoogleHTTPFailure(step string, statusCode int, body []byte) {
+	errStatus, reasons := parseGoogleErrorSummary(body)
+	log.Printf(
+		"[contenthub-drive] google request failed: step=%s http_status=%d error_status=%q reasons=%v",
+		step,
+		statusCode,
+		errStatus,
+		reasons,
+	)
+}
+
+func logGoogleTransportFailure(step string, err error) {
+	// Lepas *url.Error agar query URL (yang memuat folder ID) tidak ikut tercatat di log.
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) && urlErr.Err != nil {
+		log.Printf("[contenthub-drive] google request failed: step=%s transport_error=%v", step, urlErr.Err)
+		return
+	}
+	log.Printf("[contenthub-drive] google request failed: step=%s transport_error=%v", step, err)
 }

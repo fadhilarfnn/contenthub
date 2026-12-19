@@ -9,6 +9,7 @@
 package drive_test
 
 import (
+	"bytes"
 	"context"
 	"crypto"
 	"crypto/rand"
@@ -19,6 +20,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -322,5 +324,141 @@ func TestDriveClientServiceAccountJWTAndReadOnlyAPI(t *testing.T) {
 	}
 	if _, err := client.GetFileInFolder(ctx, "../escape"); !errors.Is(err, drive.ErrDriveInvalidFile) {
 		t.Fatalf("expected ErrDriveInvalidFile for path traversal ID, got %v", err)
+	}
+}
+
+func TestDriveClientLogsFailureMetadataWithoutSecrets(t *testing.T) {
+	const (
+		secretFolderID   = "folder_secret_do_not_log_999"
+		secretToken      = "ya29.super_secret_access_token_xyz"
+		secretEmail      = "drive-reader@contenthub-test.iam.gserviceaccount.com"
+		privKeyPEMMarker = "PRIVATE KEY"
+	)
+
+	var logBuf bytes.Buffer
+	origOut := log.Writer()
+	log.SetOutput(&logBuf)
+	t.Cleanup(func() {
+		log.SetOutput(origOut)
+	})
+
+	var failToken bool
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /token", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if failToken {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error":             "invalid_grant",
+				"error_description": "Invalid JWT for " + secretEmail + " with " + secretFolderID,
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token": secretToken,
+			"expires_in":   3600,
+			"token_type":   "Bearer",
+		})
+	})
+	mux.HandleFunc("GET /drive/v3/files", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"error": map[string]any{
+				"code":    403,
+				"status":  "PERMISSION_DENIED",
+				"message": "Drive API disabled for folder " + secretFolderID + " by " + secretEmail,
+				"errors": []map[string]string{
+					{"reason": "accessNotConfigured"},
+				},
+			},
+		})
+	})
+	mux.HandleFunc("GET /drive/v3/files/{id}", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"error": map[string]any{
+				"code":    403,
+				"status":  "PERMISSION_DENIED",
+				"message": "Forbidden on folder " + secretFolderID,
+				"errors": []map[string]string{
+					{"reason": "insufficientPermissions"},
+				},
+			},
+		})
+	})
+
+	srv := httptest.NewServer(mux)
+	_, keyPath := writeTempServiceAccountKey(t, srv.URL+"/token")
+
+	newClient := func(baseURL string) *drive.Client {
+		return drive.NewClient(drive.Options{
+			Getenv: func(k string) string {
+				switch k {
+				case "GOOGLE_APPLICATION_CREDENTIALS":
+					return keyPath
+				case "GOOGLE_DRIVE_FOLDER_ID":
+					return secretFolderID
+				default:
+					return ""
+				}
+			},
+			HTTPClient: srv.Client(),
+			APIBaseURL: baseURL,
+			Now:        func() time.Time { return time.Unix(1_800_000_000, 0) },
+		})
+	}
+
+	ctx := context.Background()
+
+	// 1. Token failure logs step=token, http_status=400, error_status="invalid_grant"
+	failToken = true
+	tokenClient := newClient(srv.URL)
+	if _, err := tokenClient.ListVideoFiles(ctx); !errors.Is(err, drive.ErrDriveUnavailable) {
+		t.Fatalf("expected ErrDriveUnavailable on token error, got %v", err)
+	}
+
+	// 2. List files failure logs step=list files, http_status=403, PERMISSION_DENIED, accessNotConfigured
+	failToken = false
+	apiClient := newClient(srv.URL)
+	if _, err := apiClient.ListVideoFiles(ctx); !errors.Is(err, drive.ErrDriveUnavailable) {
+		t.Fatalf("expected ErrDriveUnavailable on list error, got %v", err)
+	}
+
+	// 3. Get file failure logs step=get file, http_status=403, PERMISSION_DENIED, insufficientPermissions
+	if _, err := apiClient.GetFileInFolder(ctx, "vid_123"); !errors.Is(err, drive.ErrDriveUnavailable) {
+		t.Fatalf("expected ErrDriveUnavailable on get error, got %v", err)
+	}
+
+	// 4. Transport failure on list files must NOT log URL query containing folder ID
+	srvURL := srv.URL
+	srv.Close()
+	if _, err := apiClient.ListVideoFiles(ctx); !errors.Is(err, drive.ErrDriveUnavailable) {
+		t.Fatalf("expected ErrDriveUnavailable on transport error, got %v", err)
+	}
+	_ = srvURL
+
+	logged := logBuf.String()
+	for _, mustContain := range []string{
+		"step=token http_status=400 error_status=\"invalid_grant\"",
+		"step=list files http_status=403 error_status=\"PERMISSION_DENIED\" reasons=[accessNotConfigured]",
+		"step=get file http_status=403 error_status=\"PERMISSION_DENIED\" reasons=[insufficientPermissions]",
+		"step=list files transport_error=",
+	} {
+		if !strings.Contains(logged, mustContain) {
+			t.Fatalf("expected log to contain %q, got:\n%s", mustContain, logged)
+		}
+	}
+
+	for _, mustNotContain := range []string{
+		secretFolderID,
+		secretToken,
+		secretEmail,
+		privKeyPEMMarker,
+	} {
+		if strings.Contains(logged, mustNotContain) {
+			t.Fatalf("log leaked sensitive value %q:\n%s", mustNotContain, logged)
+		}
 	}
 }
