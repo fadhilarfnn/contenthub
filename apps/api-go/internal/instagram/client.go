@@ -37,8 +37,18 @@ const (
 )
 
 var (
-	ErrNotConfigured = errors.New("Integrasi Instagram uji belum dikonfigurasi: pastikan INSTAGRAM_TEST_ACCOUNT_ID dan INSTAGRAM_TEST_ACCESS_TOKEN sudah diatur.")
+	ErrNotConfigured = errors.New("Kredensial akun Instagram tidak lengkap.")
 )
+
+type Credentials struct {
+	AccountID   string
+	AccessToken string
+}
+
+type AccountProfile struct {
+	ExternalAccountID string
+	Username          string
+}
 
 type PublishReelInput struct {
 	VideoStream io.Reader
@@ -69,8 +79,8 @@ func (e *PublishError) Error() string {
 }
 
 type Publisher interface {
-	EnsureConfigured() error
-	PublishReel(ctx context.Context, input PublishReelInput, onContainerCreated func(containerID string)) (PublishReelResult, error)
+	ValidateAccount(ctx context.Context, creds Credentials) (AccountProfile, error)
+	PublishReel(ctx context.Context, creds Credentials, input PublishReelInput, onContainerCreated func(containerID string)) (PublishReelResult, error)
 }
 
 type Options struct {
@@ -131,37 +141,99 @@ func NewClient(opts Options) *Client {
 	}
 }
 
-func (c *Client) resolveConfig() (accountID string, token string, version string, err error) {
-	accountID = strings.TrimSpace(c.getenv("INSTAGRAM_TEST_ACCOUNT_ID"))
-	token = strings.TrimSpace(c.getenv("INSTAGRAM_TEST_ACCESS_TOKEN"))
-	if accountID == "" || token == "" {
-		return "", "", "", ErrNotConfigured
-	}
-
-	version = c.apiVersion
+func (c *Client) resolveVersion() string {
+	version := c.apiVersion
 	if version == "" {
 		version = strings.Trim(strings.TrimSpace(c.getenv("INSTAGRAM_GRAPH_API_VERSION")), "/")
 	}
 	if version == "" {
 		version = DefaultAPIVersion
 	}
-	return accountID, token, version, nil
+	return version
 }
 
-func (c *Client) EnsureConfigured() error {
-	_, _, _, err := c.resolveConfig()
-	return err
+func (c *Client) ValidateAccount(ctx context.Context, creds Credentials) (AccountProfile, error) {
+	accountID := strings.TrimSpace(creds.AccountID)
+	token := strings.TrimSpace(creds.AccessToken)
+	if accountID == "" || token == "" {
+		return AccountProfile{}, ErrNotConfigured
+	}
+	version := c.resolveVersion()
+
+	params := url.Values{}
+	params.Set("fields", "username")
+	endpoint := fmt.Sprintf("%s/%s/%s?%s", c.graphBaseURL, version, url.PathEscape(accountID), params.Encode())
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return AccountProfile{}, &PublishError{
+			Step:    "validate_account",
+			Code:    "IG_REQUEST_BUILD_FAILED",
+			Message: "Gagal menyiapkan permintaan validasi akun Instagram.",
+		}
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		logTransportFailure("validate_account", err)
+		return AccountProfile{}, &PublishError{
+			Step:    "validate_account",
+			Code:    "IG_TRANSPORT_ERROR",
+			Message: "Gagal menghubungi Instagram Graph API saat memvalidasi akun.",
+		}
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodySize))
+		return AccountProfile{}, handleMetaHTTPError("validate_account", resp.StatusCode, errBody, token)
+	}
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxAPIResponseSize))
+	if err != nil {
+		return AccountProfile{}, &PublishError{
+			Step:    "validate_account",
+			Code:    "IG_READ_ERROR",
+			Message: "Gagal membaca respons validasi akun Instagram.",
+		}
+	}
+
+	var payload struct {
+		ID       string `json:"id"`
+		Username string `json:"username"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil || strings.TrimSpace(payload.Username) == "" {
+		return AccountProfile{}, &PublishError{
+			Step:    "validate_account",
+			Code:    "IG_INVALID_RESPONSE",
+			Message: "Respons Instagram tidak menyertakan username akun yang valid.",
+		}
+	}
+
+	resolvedID := strings.TrimSpace(payload.ID)
+	if resolvedID == "" {
+		resolvedID = accountID
+	}
+	return AccountProfile{
+		ExternalAccountID: resolvedID,
+		Username:          strings.TrimSpace(payload.Username),
+	}, nil
 }
 
 func (c *Client) PublishReel(
 	ctx context.Context,
+	creds Credentials,
 	input PublishReelInput,
 	onContainerCreated func(containerID string),
 ) (PublishReelResult, error) {
-	accountID, token, version, err := c.resolveConfig()
-	if err != nil {
-		return PublishReelResult{}, err
+	accountID := strings.TrimSpace(creds.AccountID)
+	token := strings.TrimSpace(creds.AccessToken)
+	if accountID == "" || token == "" {
+		return PublishReelResult{}, ErrNotConfigured
 	}
+	version := c.resolveVersion()
 	if input.VideoStream == nil || input.FileSize <= 0 {
 		return PublishReelResult{}, &PublishError{
 			Step:    "upload_video",

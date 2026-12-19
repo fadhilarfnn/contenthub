@@ -27,6 +27,7 @@ import (
 	"github.com/contenthub/monorepo/apps/api-go/internal/dsl"
 	"github.com/contenthub/monorepo/apps/api-go/internal/instagram"
 	"github.com/contenthub/monorepo/apps/api-go/internal/library"
+	"github.com/contenthub/monorepo/apps/api-go/internal/secrets"
 )
 
 const maxRequestBodyBytes = 1 << 20 // 1 MiB
@@ -43,6 +44,7 @@ type Handler struct {
 	auth      *auth.Controller
 	drive     drive.Service
 	instagram instagram.Publisher
+	secrets   secrets.Cipher
 }
 
 func NewRouter(
@@ -51,7 +53,7 @@ func NewRouter(
 	authCtrl *auth.Controller,
 	driveClient drive.Service,
 ) http.Handler {
-	return NewRouterWithInstagram(repo, validator, authCtrl, driveClient, nil)
+	return NewRouterWithServices(repo, validator, authCtrl, driveClient, nil, nil)
 }
 
 func NewRouterWithInstagram(
@@ -61,6 +63,17 @@ func NewRouterWithInstagram(
 	driveClient drive.Service,
 	igClient instagram.Publisher,
 ) http.Handler {
+	return NewRouterWithServices(repo, validator, authCtrl, driveClient, igClient, nil)
+}
+
+func NewRouterWithServices(
+	repo library.Store,
+	validator ScriptValidator,
+	authCtrl *auth.Controller,
+	driveClient drive.Service,
+	igClient instagram.Publisher,
+	secretCipher secrets.Cipher,
+) http.Handler {
 	if authCtrl == nil {
 		authCtrl = auth.NewController(auth.Options{})
 	}
@@ -68,7 +81,10 @@ func NewRouterWithInstagram(
 		driveClient = drive.NewClient(drive.Options{Getenv: func(string) string { return "" }})
 	}
 	if igClient == nil {
-		igClient = instagram.NewClient(instagram.Options{Getenv: func(string) string { return "" }})
+		igClient = instagram.NewClient(instagram.Options{})
+	}
+	if secretCipher == nil {
+		secretCipher = secrets.NewCipher(secrets.Options{Getenv: func(string) string { return "" }})
 	}
 	h := &Handler{
 		repo:      repo,
@@ -76,6 +92,7 @@ func NewRouterWithInstagram(
 		auth:      authCtrl,
 		drive:     driveClient,
 		instagram: igClient,
+		secrets:   secretCipher,
 	}
 
 	rootMux := http.NewServeMux()
@@ -95,6 +112,9 @@ func NewRouterWithInstagram(
 	// Semua endpoint /api/v1/* wajib login (401) dan mutasi dilindungi CSRF (403)
 	v1Mux := http.NewServeMux()
 	v1Mux.HandleFunc("GET /api/v1/dashboard/summary", h.handleGetDashboardSummary)
+	v1Mux.HandleFunc("GET /api/v1/social-accounts", h.handleListSocialAccounts)
+	v1Mux.HandleFunc("POST /api/v1/social-accounts", h.handleCreateSocialAccount)
+	v1Mux.HandleFunc("DELETE /api/v1/social-accounts/{id}", h.handleDisableSocialAccount)
 	v1Mux.HandleFunc("GET /api/v1/series", h.handleListSeries)
 	v1Mux.HandleFunc("POST /api/v1/series", h.handleCreateSeries)
 	v1Mux.HandleFunc("GET /api/v1/contents", h.handleListContents)
@@ -142,7 +162,7 @@ func (h *Handler) handleHealth(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
 			"service":   "contenthub-api-go",
-			"version":   "1.4.0",
+			"version":   "1.5.0",
 			"status":    "degraded",
 			"database":  "unreachable",
 			"validator": "rust-cli",
@@ -154,7 +174,7 @@ func (h *Handler) handleHealth(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]string{
 		"service":   "contenthub-api-go",
-		"version":   "1.4.0",
+		"version":   "1.5.0",
 		"status":    "ok",
 		"database":  "ok",
 		"validator": "rust-cli",
@@ -528,6 +548,107 @@ func (h *Handler) handleLinkContentAsset(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusCreated, linked)
 }
 
+func (h *Handler) ensureSecretsConfigured(w http.ResponseWriter) bool {
+	if err := h.secrets.EnsureConfigured(); err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+			"code":  "SOCIAL_ACCOUNTS_NOT_CONFIGURED",
+			"error": secrets.ErrNotConfigured.Error(),
+		})
+		return false
+	}
+	return true
+}
+
+func (h *Handler) handleListSocialAccounts(w http.ResponseWriter, r *http.Request) {
+	if !h.ensureSecretsConfigured(w) {
+		return
+	}
+	items, err := h.repo.ListSocialAccounts(r.Context())
+	if err != nil {
+		handleRouteError(w, err, "Gagal memuat daftar akun sosial media")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"data": items,
+	})
+}
+
+func (h *Handler) handleCreateSocialAccount(w http.ResponseWriter, r *http.Request) {
+	if !h.ensureSecretsConfigured(w) {
+		return
+	}
+
+	obj, err := readStrictJSONObject(w, r, false)
+	if err != nil {
+		handleBodyDecodeError(w, err)
+		return
+	}
+	reqInput, err := parseCreateSocialAccountRequest(obj)
+	if err != nil {
+		handleRouteError(w, err, "Gagal memvalidasi data akun sosial media")
+		return
+	}
+
+	profile, err := h.instagram.ValidateAccount(r.Context(), instagram.Credentials{
+		AccountID:   reqInput.ExternalAccountID,
+		AccessToken: reqInput.AccessToken,
+	})
+	if err != nil {
+		msg := "Gagal memvalidasi akun Instagram dengan token tersebut."
+		var pubErr *instagram.PublishError
+		if errors.As(err, &pubErr) && strings.TrimSpace(pubErr.Message) != "" {
+			msg = pubErr.Message
+		}
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"code":  "INSTAGRAM_ACCOUNT_VALIDATION_FAILED",
+			"error": msg,
+		})
+		return
+	}
+
+	ciphertext, nonce, err := h.secrets.Encrypt(reqInput.AccessToken)
+	if err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+			"code":  "SOCIAL_ACCOUNTS_NOT_CONFIGURED",
+			"error": secrets.ErrNotConfigured.Error(),
+		})
+		return
+	}
+
+	saved, err := h.repo.CreateSocialAccount(r.Context(), library.CreateSocialAccountInput{
+		Platform:          reqInput.Platform,
+		ExternalAccountID: profile.ExternalAccountID,
+		DisplayName:       profile.Username,
+		TokenCiphertext:   ciphertext,
+		TokenNonce:        nonce,
+	})
+	if err != nil {
+		handleRouteError(w, err, "Gagal menyimpan akun sosial media")
+		return
+	}
+
+	writeJSON(w, http.StatusCreated, saved)
+}
+
+func (h *Handler) handleDisableSocialAccount(w http.ResponseWriter, r *http.Request) {
+	if !h.ensureSecretsConfigured(w) {
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	if !library.IsValidUUID(id) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"error": "id akun sosial media tidak valid",
+		})
+		return
+	}
+	disabled, err := h.repo.DisableSocialAccount(r.Context(), id)
+	if err != nil {
+		handleRouteError(w, err, "Gagal menonaktifkan akun sosial media")
+		return
+	}
+	writeJSON(w, http.StatusOK, disabled)
+}
+
 func (h *Handler) handleCreatePublication(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.PathValue("id"))
 	if !library.IsValidUUID(id) {
@@ -549,12 +670,8 @@ func (h *Handler) handleCreatePublication(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	// Fail closed secara sinkron jika akun uji Instagram belum dikonfigurasi.
-	if err := h.instagram.EnsureConfigured(); err != nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]string{
-			"code":  "INSTAGRAM_NOT_CONFIGURED",
-			"error": instagram.ErrNotConfigured.Error(),
-		})
+	// Fail closed bila kunci enkripsi TOKEN_ENCRYPTION_KEY belum valid.
+	if !h.ensureSecretsConfigured(w) {
 		return
 	}
 
@@ -650,8 +767,19 @@ func (h *Handler) runInstagramPublication(queued library.QueuedPublicationContex
 		return
 	}
 
+	// Dekripsi token di memori hanya saat dipakai untuk mengunggah ke Instagram.
+	accessToken, err := h.secrets.Decrypt(queued.TokenCiphertext, queued.TokenNonce)
+	if err != nil {
+		failPub("TOKEN_DECRYPT_FAILED", "Gagal mendekripsi token akun Instagram yang tersimpan.", "")
+		return
+	}
+
 	res, err := h.instagram.PublishReel(
 		bgCtx,
+		instagram.Credentials{
+			AccountID:   queued.ExternalAccountID,
+			AccessToken: accessToken,
+		},
 		instagram.PublishReelInput{
 			VideoStream: stream,
 			FileSize:    sizeBytes,
@@ -757,6 +885,21 @@ func handleRouteError(w http.ResponseWriter, err error, fallbackMessage string) 
 		writeJSON(w, http.StatusNotFound, map[string]string{
 			"code":  "PUBLICATION_NOT_FOUND",
 			"error": library.ErrPublicationNotFound.Error(),
+		})
+	case errors.Is(err, library.ErrSocialAccountNotFound):
+		writeJSON(w, http.StatusNotFound, map[string]string{
+			"code":  "SOCIAL_ACCOUNT_NOT_FOUND",
+			"error": library.ErrSocialAccountNotFound.Error(),
+		})
+	case errors.Is(err, library.ErrSocialAccountAlreadyExists):
+		writeJSON(w, http.StatusConflict, map[string]string{
+			"code":  "SOCIAL_ACCOUNT_ALREADY_EXISTS",
+			"error": library.ErrSocialAccountAlreadyExists.Error(),
+		})
+	case errors.Is(err, library.ErrSocialAccountDisabled):
+		writeJSON(w, http.StatusConflict, map[string]string{
+			"code":  "SOCIAL_ACCOUNT_DISABLED",
+			"error": library.ErrSocialAccountDisabled.Error(),
 		})
 	case errors.Is(err, library.ErrAssetNotFound):
 		writeJSON(w, http.StatusNotFound, map[string]string{
@@ -1267,11 +1410,64 @@ func parseLinkDriveAssetRequest(obj map[string]json.RawMessage) (linkDriveAssetR
 	}, nil
 }
 
+type createSocialAccountRequestInput struct {
+	Platform          string
+	ExternalAccountID string
+	AccessToken       string
+}
+
+func parseCreateSocialAccountRequest(obj map[string]json.RawMessage) (createSocialAccountRequestInput, error) {
+	if err := checkAllowedKeys(obj, map[string]bool{
+		"platform":            true,
+		"external_account_id": true,
+		"access_token":        true,
+	}); err != nil {
+		return createSocialAccountRequestInput{}, err
+	}
+
+	rawPlatform, hasPlatform := obj["platform"]
+	platformStr, ok := parseJSONString(rawPlatform)
+	if !hasPlatform || !ok {
+		return createSocialAccountRequestInput{}, errors.Join(library.ErrInvalidInput, errors.New("platform harus instagram"))
+	}
+	platform, err := library.ValidatePublicationPlatform(platformStr)
+	if err != nil {
+		return createSocialAccountRequestInput{}, err
+	}
+
+	rawExtID, hasExtID := obj["external_account_id"]
+	extIDStr, ok := parseJSONString(rawExtID)
+	if !hasExtID || !ok {
+		return createSocialAccountRequestInput{}, errors.Join(library.ErrInvalidInput, errors.New("external_account_id wajib diisi"))
+	}
+	trimmedExtID := strings.TrimSpace(extIDStr)
+	if trimmedExtID == "" || len(trimmedExtID) > 128 {
+		return createSocialAccountRequestInput{}, errors.Join(library.ErrInvalidInput, errors.New("external_account_id harus 1–128 karakter"))
+	}
+
+	rawToken, hasToken := obj["access_token"]
+	tokenStr, ok := parseJSONString(rawToken)
+	if !hasToken || !ok {
+		return createSocialAccountRequestInput{}, errors.Join(library.ErrInvalidInput, errors.New("access_token wajib diisi"))
+	}
+	trimmedToken := strings.TrimSpace(tokenStr)
+	if trimmedToken == "" {
+		return createSocialAccountRequestInput{}, errors.Join(library.ErrInvalidInput, errors.New("access_token wajib diisi"))
+	}
+
+	return createSocialAccountRequestInput{
+		Platform:          platform,
+		ExternalAccountID: trimmedExtID,
+		AccessToken:       trimmedToken,
+	}, nil
+}
+
 func parseCreatePublicationRequest(obj map[string]json.RawMessage) (library.CreatePublicationInput, error) {
 	if err := checkAllowedKeys(obj, map[string]bool{
-		"platform": true,
-		"asset_id": true,
-		"caption":  true,
+		"platform":   true,
+		"asset_id":   true,
+		"account_id": true,
+		"caption":    true,
 	}); err != nil {
 		return library.CreatePublicationInput{}, err
 	}
@@ -1292,6 +1488,12 @@ func parseCreatePublicationRequest(obj map[string]json.RawMessage) (library.Crea
 		return library.CreatePublicationInput{}, errors.Join(library.ErrInvalidInput, errors.New("asset_id harus berformat UUID yang valid"))
 	}
 
+	rawAccountID, hasAccountID := obj["account_id"]
+	accountIDStr, ok := parseJSONString(rawAccountID)
+	if !hasAccountID || !ok || !library.IsValidUUID(accountIDStr) {
+		return library.CreatePublicationInput{}, errors.Join(library.ErrInvalidInput, errors.New("account_id harus berformat UUID yang valid"))
+	}
+
 	caption := ""
 	if rawCaption, exists := obj["caption"]; exists && !isJSONNull(rawCaption) {
 		captionStr, ok := parseJSONString(rawCaption)
@@ -1306,9 +1508,10 @@ func parseCreatePublicationRequest(obj map[string]json.RawMessage) (library.Crea
 	}
 
 	return library.CreatePublicationInput{
-		Platform: platform,
-		AssetID:  strings.TrimSpace(assetIDStr),
-		Caption:  caption,
+		Platform:  platform,
+		AssetID:   strings.TrimSpace(assetIDStr),
+		AccountID: strings.TrimSpace(accountIDStr),
+		Caption:   caption,
 	}, nil
 }
 

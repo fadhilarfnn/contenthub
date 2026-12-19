@@ -1,8 +1,8 @@
 // ============================================================
 // File      : client_test.go
 // Proyek    : ContentHub (apps/api-go/internal/instagram)
-// Deskripsi : Unit test klien Instagram Reels Resumable Upload menggunakan
-//             httptest tanpa menyentuh Graph API / rupload asli.
+// Deskripsi : Unit test klien Instagram Reels Resumable Upload & ValidateAccount
+//             (kredensial per panggilan) menggunakan httptest tanpa Graph API asli.
 // ============================================================
 
 package instagram_test
@@ -24,14 +24,12 @@ import (
 	"github.com/contenthub/monorepo/apps/api-go/internal/instagram"
 )
 
-func TestInstagramClientFailClosedWhenEnvMissing(t *testing.T) {
-	client := instagram.NewClient(instagram.Options{
-		Getenv: func(string) string { return "" },
-	})
-	if err := client.EnsureConfigured(); !errors.Is(err, instagram.ErrNotConfigured) {
-		t.Fatalf("expected ErrNotConfigured, got %v", err)
+func TestInstagramClientRejectsEmptyCredentials(t *testing.T) {
+	client := instagram.NewClient(instagram.Options{})
+	if _, err := client.ValidateAccount(context.Background(), instagram.Credentials{}); !errors.Is(err, instagram.ErrNotConfigured) {
+		t.Fatalf("expected ErrNotConfigured from ValidateAccount, got %v", err)
 	}
-	_, err := client.PublishReel(context.Background(), instagram.PublishReelInput{
+	_, err := client.PublishReel(context.Background(), instagram.Credentials{}, instagram.PublishReelInput{
 		VideoStream: bytes.NewReader([]byte("video")),
 		FileSize:    5,
 		Caption:     "test",
@@ -41,9 +39,73 @@ func TestInstagramClientFailClosedWhenEnvMissing(t *testing.T) {
 	}
 }
 
+func TestInstagramClientValidateAccountHappyPathAndErrors(t *testing.T) {
+	const accountID = "17841400001234567"
+	const secretToken = "DUMMY_VALIDATE_TOKEN_SECRET_111"
+
+	var failMode atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			t.Fatalf("expected GET, got %s", r.Method)
+		}
+		if r.Header.Get("Authorization") != "Bearer "+secretToken {
+			t.Fatalf("expected Bearer token header")
+		}
+		if r.URL.Query().Get("access_token") != "" {
+			t.Fatalf("token must not be sent in query string")
+		}
+		if r.URL.Query().Get("fields") != "username" {
+			t.Fatalf("expected fields=username, got %q", r.URL.Query().Get("fields"))
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if failMode.Load() {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error": map[string]any{
+					"message": "Invalid OAuth token echoing " + secretToken,
+					"type":    "OAuthException",
+					"code":    190,
+				},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":       accountID,
+			"username": "contenthub_creator",
+		})
+	}))
+	defer srv.Close()
+
+	client := instagram.NewClient(instagram.Options{GraphBaseURL: srv.URL})
+	creds := instagram.Credentials{AccountID: accountID, AccessToken: secretToken}
+
+	profile, err := client.ValidateAccount(context.Background(), creds)
+	if err != nil {
+		t.Fatalf("expected ValidateAccount success, got %v", err)
+	}
+	if profile.Username != "contenthub_creator" || profile.ExternalAccountID != accountID {
+		t.Fatalf("unexpected profile: %+v", profile)
+	}
+
+	var logBuf bytes.Buffer
+	origOut := log.Writer()
+	log.SetOutput(&logBuf)
+	defer log.SetOutput(origOut)
+
+	failMode.Store(true)
+	_, err = client.ValidateAccount(context.Background(), creds)
+	var pubErr *instagram.PublishError
+	if !errors.As(err, &pubErr) || pubErr.Code != "IG_API_190" {
+		t.Fatalf("expected IG_API_190, got %v", err)
+	}
+	if strings.Contains(pubErr.Message, secretToken) || strings.Contains(logBuf.String(), secretToken) {
+		t.Fatalf("token leaked in ValidateAccount error or log")
+	}
+}
+
 func TestInstagramClientPublishReelResumableHappyPath(t *testing.T) {
 	const accountID = "17841400001234567"
-	const secretToken = "EAA_TEST_SECRET_TOKEN_987654"
+	const secretToken = "DUMMY_TEST_SECRET_TOKEN_987654"
 	const containerID = "17910503208554013"
 	const mediaID = "18001234567890123"
 	videoBytes := []byte("mock-mp4-reel-stream-data-1234567890")
@@ -141,20 +203,11 @@ func TestInstagramClientPublishReelResumableHappyPath(t *testing.T) {
 		RuploadBaseURL:  ruploadSrv.URL,
 		PollInterval:    5 * time.Millisecond,
 		MaxPollAttempts: 5,
-		Getenv: func(k string) string {
-			switch k {
-			case "INSTAGRAM_TEST_ACCOUNT_ID":
-				return accountID
-			case "INSTAGRAM_TEST_ACCESS_TOKEN":
-				return secretToken
-			default:
-				return ""
-			}
-		},
 	})
+	creds := instagram.Credentials{AccountID: accountID, AccessToken: secretToken}
 
 	var callbackContainerID string
-	res, err := client.PublishReel(context.Background(), instagram.PublishReelInput{
+	res, err := client.PublishReel(context.Background(), creds, instagram.PublishReelInput{
 		VideoStream: bytes.NewReader(videoBytes),
 		FileSize:    int64(len(videoBytes)),
 		Caption:     "Caption uji Reels",
@@ -183,7 +236,7 @@ func TestInstagramClientPublishReelResumableHappyPath(t *testing.T) {
 
 func TestInstagramClientHandlesMetaErrorsWithoutLeakingToken(t *testing.T) {
 	const accountID = "17841400001234567"
-	const secretToken = "EAA_SECRET_MUST_NOT_LEAK_12345"
+	const secretToken = "DUMMY_SECRET_MUST_NOT_LEAK_12345"
 
 	var logBuf bytes.Buffer
 	origOut := log.Writer()
@@ -209,19 +262,12 @@ func TestInstagramClientHandlesMetaErrorsWithoutLeakingToken(t *testing.T) {
 		RuploadBaseURL:  graphSrv.URL,
 		PollInterval:    5 * time.Millisecond,
 		MaxPollAttempts: 3,
-		Getenv: func(k string) string {
-			switch k {
-			case "INSTAGRAM_TEST_ACCOUNT_ID":
-				return accountID
-			case "INSTAGRAM_TEST_ACCESS_TOKEN":
-				return secretToken
-			default:
-				return ""
-			}
-		},
 	})
 
-	_, err := client.PublishReel(context.Background(), instagram.PublishReelInput{
+	_, err := client.PublishReel(context.Background(), instagram.Credentials{
+		AccountID:   accountID,
+		AccessToken: secretToken,
+	}, instagram.PublishReelInput{
 		VideoStream: bytes.NewReader([]byte("video")),
 		FileSize:    5,
 	}, nil)
@@ -242,7 +288,7 @@ func TestInstagramClientHandlesMetaErrorsWithoutLeakingToken(t *testing.T) {
 
 func TestInstagramClientRejectsUntrustedUploadURIAndProcessingError(t *testing.T) {
 	const accountID = "17841400001234567"
-	const secretToken = "EAA_TEST_TOKEN_UNT"
+	const secretToken = "DUMMY_TEST_TOKEN_UNT"
 	const containerID = "179999"
 
 	var sendUntrustedURI atomic.Bool
@@ -278,20 +324,12 @@ func TestInstagramClientRejectsUntrustedUploadURIAndProcessingError(t *testing.T
 		RuploadBaseURL:  ruploadSrv.URL,
 		PollInterval:    5 * time.Millisecond,
 		MaxPollAttempts: 3,
-		Getenv: func(k string) string {
-			if k == "INSTAGRAM_TEST_ACCOUNT_ID" {
-				return accountID
-			}
-			if k == "INSTAGRAM_TEST_ACCESS_TOKEN" {
-				return secretToken
-			}
-			return ""
-		},
 	})
+	creds := instagram.Credentials{AccountID: accountID, AccessToken: secretToken}
 
 	// 1. Untrusted upload URI blocked
 	sendUntrustedURI.Store(true)
-	_, err := client.PublishReel(context.Background(), instagram.PublishReelInput{
+	_, err := client.PublishReel(context.Background(), creds, instagram.PublishReelInput{
 		VideoStream: bytes.NewReader([]byte("video")),
 		FileSize:    5,
 	}, nil)
@@ -302,7 +340,7 @@ func TestInstagramClientRejectsUntrustedUploadURIAndProcessingError(t *testing.T
 
 	// 2. Processing ERROR reported without leaking token
 	sendUntrustedURI.Store(false)
-	_, err = client.PublishReel(context.Background(), instagram.PublishReelInput{
+	_, err = client.PublishReel(context.Background(), creds, instagram.PublishReelInput{
 		VideoStream: bytes.NewReader([]byte("video")),
 		FileSize:    5,
 	}, nil)
@@ -316,7 +354,7 @@ func TestInstagramClientRejectsUntrustedUploadURIAndProcessingError(t *testing.T
 
 func TestInstagramClientHandlesRuploadDebugInfoAndNonJSONErrors(t *testing.T) {
 	const accountID = "17841400001234567"
-	const secretToken = "EAA_RUPLOAD_SECRET_TOKEN_XYZ"
+	const secretToken = "DUMMY_RUPLOAD_SECRET_TOKEN_XYZ"
 	const containerID = "17910503208559999"
 
 	var mode atomic.Int32
@@ -356,16 +394,8 @@ func TestInstagramClientHandlesRuploadDebugInfoAndNonJSONErrors(t *testing.T) {
 		RuploadBaseURL:  ruploadSrv.URL,
 		PollInterval:    5 * time.Millisecond,
 		MaxPollAttempts: 3,
-		Getenv: func(k string) string {
-			if k == "INSTAGRAM_TEST_ACCOUNT_ID" {
-				return accountID
-			}
-			if k == "INSTAGRAM_TEST_ACCESS_TOKEN" {
-				return secretToken
-			}
-			return ""
-		},
 	})
+	creds := instagram.Credentials{AccountID: accountID, AccessToken: secretToken}
 
 	var logBuf bytes.Buffer
 	origOut := log.Writer()
@@ -375,7 +405,7 @@ func TestInstagramClientHandlesRuploadDebugInfoAndNonJSONErrors(t *testing.T) {
 	// 1. JSON debug_info 400 response
 	mode.Store(0)
 	videoData := []byte("0123456789abcdef")
-	_, err := client.PublishReel(context.Background(), instagram.PublishReelInput{
+	_, err := client.PublishReel(context.Background(), creds, instagram.PublishReelInput{
 		VideoStream: bytes.NewReader(videoData),
 		FileSize:    int64(len(videoData)),
 	}, nil)
@@ -419,7 +449,7 @@ func TestInstagramClientHandlesRuploadDebugInfoAndNonJSONErrors(t *testing.T) {
 	// 2. Non-JSON 400 response (>250 chars) truncated to 200 chars and redacted
 	logBuf.Reset()
 	mode.Store(1)
-	_, err = client.PublishReel(context.Background(), instagram.PublishReelInput{
+	_, err = client.PublishReel(context.Background(), creds, instagram.PublishReelInput{
 		VideoStream: bytes.NewReader(videoData),
 		FileSize:    int64(len(videoData)),
 	}, nil)

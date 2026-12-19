@@ -25,8 +25,11 @@ var (
 	ErrPublicationNotFound       = errors.New("Publikasi tidak ditemukan.")
 	ErrPublicationActiveConflict = errors.New("Publikasi untuk video ini di platform tersebut sedang diproses.")
 	ErrContentNotReadyToPublish  = errors.New("Naskah belum berstatus siap_unggah. Pastikan validasi terakhir lolos dan video Drive sudah tertaut.")
-	ErrAssetNotFound             = errors.New("Aset video tidak ditemukan pada naskah ini.")
-	ErrAssetNotVideo             = errors.New("Hanya aset bertipe video/* yang dapat diunggah ke Instagram.")
+	ErrAssetNotFound              = errors.New("Aset video tidak ditemukan pada naskah ini.")
+	ErrAssetNotVideo              = errors.New("Hanya aset bertipe video/* yang dapat diunggah ke Instagram.")
+	ErrSocialAccountNotFound      = errors.New("Akun sosial media tidak ditemukan.")
+	ErrSocialAccountAlreadyExists = errors.New("Akun sosial media dengan platform dan ID tersebut sudah terdaftar.")
+	ErrSocialAccountDisabled      = errors.New("Akun sosial media sedang dinonaktifkan atau tokennya sudah dihapus.")
 	uuidPattern                  = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 	allowedTypes                 = map[string]bool{"education": true, "general": true, "viral": true}
 	allowedPlatforms             = map[string]bool{"tiktok": true, "youtube_shorts": true, "instagram_reels": true}
@@ -63,9 +66,35 @@ type Store interface {
 	ListContentAssets(ctx context.Context, contentID string) ([]DriveAsset, error)
 	LinkContentAsset(ctx context.Context, contentID string, input LinkDriveAssetInput, expectedVersion int) (LinkedDriveAssetResponse, error)
 	GetDashboardSummary(ctx context.Context, workspaceID string) (DashboardSummary, error)
+	ListSocialAccounts(ctx context.Context) ([]SocialAccount, error)
+	CreateSocialAccount(ctx context.Context, input CreateSocialAccountInput) (SocialAccount, error)
+	DisableSocialAccount(ctx context.Context, id string) (SocialAccount, error)
 	CreatePublication(ctx context.Context, contentID string, input CreatePublicationInput) (QueuedPublicationContext, error)
 	GetPublication(ctx context.Context, id string) (Publication, error)
 	UpdatePublicationStatus(ctx context.Context, id string, input UpdatePublicationStatusInput) error
+}
+
+const (
+	SocialAccountStatusActive   = "active"
+	SocialAccountStatusDisabled = "disabled"
+)
+
+type SocialAccount struct {
+	ID                string    `json:"id"`
+	Platform          string    `json:"platform"`
+	ExternalAccountID string    `json:"external_account_id"`
+	DisplayName       string    `json:"display_name"`
+	Status            string    `json:"status"`
+	CreatedAt         time.Time `json:"created_at"`
+	UpdatedAt         time.Time `json:"updated_at"`
+}
+
+type CreateSocialAccountInput struct {
+	Platform          string
+	ExternalAccountID string
+	DisplayName       string
+	TokenCiphertext   []byte
+	TokenNonce        []byte
 }
 
 const (
@@ -83,6 +112,7 @@ type Publication struct {
 	ID              string    `json:"id"`
 	MasterContentID string    `json:"master_content_id"`
 	DriveAssetID    string    `json:"drive_asset_id"`
+	SocialAccountID *string   `json:"social_account_id"`
 	Platform        string    `json:"platform"`
 	Status          string    `json:"status"`
 	ContainerID     *string   `json:"container_id"`
@@ -94,9 +124,10 @@ type Publication struct {
 }
 
 type CreatePublicationInput struct {
-	Platform string
-	AssetID  string
-	Caption  string
+	Platform  string
+	AssetID   string
+	AccountID string
+	Caption   string
 }
 
 type UpdatePublicationStatusInput struct {
@@ -108,10 +139,13 @@ type UpdatePublicationStatusInput struct {
 }
 
 type QueuedPublicationContext struct {
-	Publication   Publication
-	DriveFileID   string
-	FileSizeBytes *int64
-	MimeType      string
+	Publication       Publication
+	DriveFileID       string
+	FileSizeBytes     *int64
+	MimeType          string
+	ExternalAccountID string
+	TokenCiphertext   []byte
+	TokenNonce        []byte
 }
 
 const (

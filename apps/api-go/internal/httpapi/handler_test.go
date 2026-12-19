@@ -77,20 +77,30 @@ type inMemoryLibraryStore struct {
 	validations            map[string][]library.ValidationRunResult
 	assets                 map[string][]library.DriveAsset
 	assetByDriveID         map[string]string
+	socialAccounts         map[string]library.SocialAccount
+	socialAccountOrder     []string
+	socialAccountSecrets   map[string]inMemoryTokenPair
 	publications           map[string]library.Publication
 	failWithDBUnavailable  bool
 	onBeforeSaveValidation func(contentID string, expectedVersion int)
 	onBeforeLinkAsset      func(contentID string, expectedVersion int)
 }
 
+type inMemoryTokenPair struct {
+	ciphertext []byte
+	nonce      []byte
+}
+
 func newInMemoryStore() *inMemoryLibraryStore {
 	return &inMemoryLibraryStore{
-		series:         make(map[string]library.Series),
-		contents:       make(map[string]library.MasterContent),
-		validations:    make(map[string][]library.ValidationRunResult),
-		assets:         make(map[string][]library.DriveAsset),
-		assetByDriveID: make(map[string]string),
-		publications:   make(map[string]library.Publication),
+		series:               make(map[string]library.Series),
+		contents:             make(map[string]library.MasterContent),
+		validations:          make(map[string][]library.ValidationRunResult),
+		assets:               make(map[string][]library.DriveAsset),
+		assetByDriveID:       make(map[string]string),
+		socialAccounts:       make(map[string]library.SocialAccount),
+		socialAccountSecrets: make(map[string]inMemoryTokenPair),
+		publications:         make(map[string]library.Publication),
 	}
 }
 
@@ -604,6 +614,73 @@ func (s *inMemoryLibraryStore) GetDashboardSummary(ctx context.Context, workspac
 	return summary, nil
 }
 
+func (s *inMemoryLibraryStore) ListSocialAccounts(ctx context.Context) ([]library.SocialAccount, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.ensureAvailable(); err != nil {
+		return nil, err
+	}
+	out := make([]library.SocialAccount, 0, len(s.socialAccountOrder))
+	for i := len(s.socialAccountOrder) - 1; i >= 0; i-- {
+		out = append(out, s.socialAccounts[s.socialAccountOrder[i]])
+	}
+	return out, nil
+}
+
+func (s *inMemoryLibraryStore) CreateSocialAccount(ctx context.Context, input library.CreateSocialAccountInput) (library.SocialAccount, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.ensureAvailable(); err != nil {
+		return library.SocialAccount{}, err
+	}
+	platform, err := library.ValidatePublicationPlatform(input.Platform)
+	if err != nil {
+		return library.SocialAccount{}, err
+	}
+	for _, existing := range s.socialAccounts {
+		if existing.Platform == platform && existing.ExternalAccountID == input.ExternalAccountID {
+			return library.SocialAccount{}, library.ErrSocialAccountAlreadyExists
+		}
+	}
+	now := time.Now().UTC()
+	item := library.SocialAccount{
+		ID:                s.nextUUID(),
+		Platform:          platform,
+		ExternalAccountID: input.ExternalAccountID,
+		DisplayName:       input.DisplayName,
+		Status:            library.SocialAccountStatusActive,
+		CreatedAt:         now,
+		UpdatedAt:         now,
+	}
+	s.socialAccounts[item.ID] = item
+	s.socialAccountOrder = append(s.socialAccountOrder, item.ID)
+	s.socialAccountSecrets[item.ID] = inMemoryTokenPair{
+		ciphertext: append([]byte(nil), input.TokenCiphertext...),
+		nonce:      append([]byte(nil), input.TokenNonce...),
+	}
+	return item, nil
+}
+
+func (s *inMemoryLibraryStore) DisableSocialAccount(ctx context.Context, id string) (library.SocialAccount, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.ensureAvailable(); err != nil {
+		return library.SocialAccount{}, err
+	}
+	if !library.IsValidUUID(id) {
+		return library.SocialAccount{}, errors.Join(library.ErrInvalidInput, errors.New("id akun sosial media tidak valid"))
+	}
+	item, ok := s.socialAccounts[id]
+	if !ok {
+		return library.SocialAccount{}, library.ErrSocialAccountNotFound
+	}
+	item.Status = library.SocialAccountStatusDisabled
+	item.UpdatedAt = time.Now().UTC()
+	s.socialAccounts[id] = item
+	delete(s.socialAccountSecrets, id)
+	return item, nil
+}
+
 func (s *inMemoryLibraryStore) CreatePublication(ctx context.Context, contentID string, input library.CreatePublicationInput) (library.QueuedPublicationContext, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -615,6 +692,9 @@ func (s *inMemoryLibraryStore) CreatePublication(ctx context.Context, contentID 
 	}
 	if !library.IsValidUUID(input.AssetID) {
 		return library.QueuedPublicationContext{}, errors.Join(library.ErrInvalidInput, errors.New("asset_id harus berformat UUID yang valid"))
+	}
+	if !library.IsValidUUID(input.AccountID) {
+		return library.QueuedPublicationContext{}, errors.Join(library.ErrInvalidInput, errors.New("account_id harus berformat UUID yang valid"))
 	}
 	platform, err := library.ValidatePublicationPlatform(input.Platform)
 	if err != nil {
@@ -650,19 +730,32 @@ func (s *inMemoryLibraryStore) CreatePublication(ctx context.Context, contentID 
 		return library.QueuedPublicationContext{}, library.ErrAssetNotVideo
 	}
 
+	account, ok := s.socialAccounts[input.AccountID]
+	if !ok || account.Platform != platform {
+		return library.QueuedPublicationContext{}, library.ErrSocialAccountNotFound
+	}
+	secretPair, hasSecret := s.socialAccountSecrets[input.AccountID]
+	if account.Status != library.SocialAccountStatusActive || !hasSecret || len(secretPair.ciphertext) == 0 || len(secretPair.nonce) == 0 {
+		return library.QueuedPublicationContext{}, library.ErrSocialAccountDisabled
+	}
+
 	for _, existing := range s.publications {
+		sameAccount := existing.SocialAccountID != nil && *existing.SocialAccountID == account.ID
 		if existing.DriveAssetID == targetAsset.ID &&
 			existing.Platform == platform &&
+			sameAccount &&
 			(existing.Status == library.PublicationStatusQueued || existing.Status == library.PublicationStatusProcessing) {
 			return library.QueuedPublicationContext{}, library.ErrPublicationActiveConflict
 		}
 	}
 
 	now := time.Now().UTC()
+	accID := account.ID
 	pub := library.Publication{
 		ID:              s.nextUUID(),
 		MasterContentID: contentID,
 		DriveAssetID:    targetAsset.ID,
+		SocialAccountID: &accID,
 		Platform:        platform,
 		Status:          library.PublicationStatusQueued,
 		CreatedAt:       now,
@@ -671,10 +764,13 @@ func (s *inMemoryLibraryStore) CreatePublication(ctx context.Context, contentID 
 	s.publications[pub.ID] = pub
 
 	return library.QueuedPublicationContext{
-		Publication:   pub,
-		DriveFileID:   targetAsset.DriveFileID,
-		FileSizeBytes: targetAsset.FileSizeBytes,
-		MimeType:      targetAsset.MimeType,
+		Publication:       pub,
+		DriveFileID:       targetAsset.DriveFileID,
+		FileSizeBytes:     targetAsset.FileSizeBytes,
+		MimeType:          targetAsset.MimeType,
+		ExternalAccountID: account.ExternalAccountID,
+		TokenCiphertext:   append([]byte(nil), secretPair.ciphertext...),
+		TokenNonce:        append([]byte(nil), secretPair.nonce...),
 	}, nil
 }
 

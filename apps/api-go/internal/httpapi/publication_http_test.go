@@ -1,9 +1,9 @@
 // ============================================================
 // File      : publication_http_test.go
 // Proyek    : ContentHub (apps/api-go/internal/httpapi)
-// Deskripsi : Integration test endpoint publikasi Instagram Reels
+// Deskripsi : Integration test endpoint publikasi Instagram Reels multi-akun
 //             (POST /api/v1/contents/{id}/publications & GET /api/v1/publications/{id})
-//             dengan fake Drive & httptest Instagram tanpa menyentuh layanan nyata.
+//             dengan enkripsi token AES-256-GCM, fake Drive, & httptest Instagram.
 // ============================================================
 
 package httpapi_test
@@ -11,6 +11,8 @@ package httpapi_test
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -26,7 +28,48 @@ import (
 	"github.com/contenthub/monorepo/apps/api-go/internal/httpapi"
 	"github.com/contenthub/monorepo/apps/api-go/internal/instagram"
 	"github.com/contenthub/monorepo/apps/api-go/internal/library"
+	"github.com/contenthub/monorepo/apps/api-go/internal/secrets"
 )
+
+func newTestCipher(t *testing.T) secrets.Cipher {
+	t.Helper()
+	key := make([]byte, 32)
+	if _, err := rand.Read(key); err != nil {
+		t.Fatalf("rand.Read: %v", err)
+	}
+	b64 := base64.StdEncoding.EncodeToString(key)
+	return secrets.NewCipher(secrets.Options{
+		Getenv: mapEnv(map[string]string{
+			secrets.EnvTokenEncryptionKey: b64,
+		}),
+	})
+}
+
+func seedSocialAccount(
+	t *testing.T,
+	repo *inMemoryLibraryStore,
+	cipher secrets.Cipher,
+	externalID string,
+	username string,
+	accessToken string,
+) library.SocialAccount {
+	t.Helper()
+	ct, nonce, err := cipher.Encrypt(accessToken)
+	if err != nil {
+		t.Fatalf("encrypt seed token: %v", err)
+	}
+	acc, err := repo.CreateSocialAccount(context.Background(), library.CreateSocialAccountInput{
+		Platform:          "instagram",
+		ExternalAccountID: externalID,
+		DisplayName:       username,
+		TokenCiphertext:   ct,
+		TokenNonce:        nonce,
+	})
+	if err != nil {
+		t.Fatalf("seed CreateSocialAccount: %v", err)
+	}
+	return acc
+}
 
 func seedReadyContentWithVideo(
 	t *testing.T,
@@ -105,12 +148,14 @@ func pollUntilTerminal(
 
 func TestPublicationHappyPathAndDoubleUploadConflict(t *testing.T) {
 	const accountID = "17841400001234567"
-	const secretToken = "EAA_HTTP_TEST_SECRET_TOKEN"
+	const secretToken = "DUMMY_HTTP_TEST_SECRET_TOKEN"
 	const containerID = "17910503208554999"
 	const mediaID = "18001234567899999"
 	videoPayload := []byte("streamed-drive-video-bytes-for-reels-test")
 
 	repo := newInMemoryStore()
+	cipher := newTestCipher(t)
+	account := seedSocialAccount(t, repo, cipher, accountID, "akun_reels_satu", secretToken)
 	content, asset := seedReadyContentWithVideo(t, repo, "video/mp4", int64(len(videoPayload)), true)
 
 	runner, err := dsl.NewRunnerFromEnv()
@@ -125,6 +170,9 @@ func TestPublicationHappyPathAndDoubleUploadConflict(t *testing.T) {
 	var pollCount atomic.Int32
 
 	ruploadSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "OAuth "+secretToken {
+			t.Errorf("expected decrypted token on rupload Authorization header")
+		}
 		select {
 		case uploadStarted <- struct{}{}:
 		default:
@@ -178,13 +226,9 @@ func TestPublicationHappyPathAndDoubleUploadConflict(t *testing.T) {
 		RuploadBaseURL:  ruploadSrv.URL,
 		PollInterval:    5 * time.Millisecond,
 		MaxPollAttempts: 10,
-		Getenv: mapEnv(map[string]string{
-			"INSTAGRAM_TEST_ACCOUNT_ID":   accountID,
-			"INSTAGRAM_TEST_ACCESS_TOKEN": secretToken,
-		}),
 	})
 
-	srv := httptest.NewServer(httpapi.NewRouterWithInstagram(repo, runner, newTestAuthController(), fakeDrive, igClient))
+	srv := httptest.NewServer(httpapi.NewRouterWithServices(repo, runner, newTestAuthController(), fakeDrive, igClient, cipher))
 	defer srv.Close()
 	client := srv.Client()
 	baseURL := srv.URL
@@ -209,9 +253,10 @@ func TestPublicationHappyPathAndDoubleUploadConflict(t *testing.T) {
 
 	// 1. Accepted 202
 	res := postPub(content.ID, map[string]any{
-		"platform": "instagram",
-		"asset_id": asset.ID,
-		"caption":  "Halo Instagram Reels!",
+		"platform":   "instagram",
+		"asset_id":   asset.ID,
+		"account_id": account.ID,
+		"caption":    "Halo Instagram Reels!",
 	}, true)
 	var queued library.Publication
 	_ = json.NewDecoder(res.Body).Decode(&queued)
@@ -219,19 +264,22 @@ func TestPublicationHappyPathAndDoubleUploadConflict(t *testing.T) {
 	if res.StatusCode != http.StatusAccepted || queued.Status != library.PublicationStatusQueued {
 		t.Fatalf("expected 202 queued, got status=%d body=%+v", res.StatusCode, queued)
 	}
+	if queued.SocialAccountID == nil || *queued.SocialAccountID != account.ID {
+		t.Fatalf("expected social_account_id=%s, got %+v", account.ID, queued.SocialAccountID)
+	}
 
-	// Tunggu hingga goroutine aktif mengunggah agar pasti berstatus processing
 	select {
 	case <-uploadStarted:
 	case <-time.After(2 * time.Second):
 		t.Fatalf("background upload did not start")
 	}
 
-	// 2. Double upload conflict while first publication is active
+	// 2. Double upload conflict while first publication is active for same account
 	dupRes := postPub(content.ID, map[string]any{
-		"platform": "instagram",
-		"asset_id": asset.ID,
-		"caption":  "Dobel!",
+		"platform":   "instagram",
+		"asset_id":   asset.ID,
+		"account_id": account.ID,
+		"caption":    "Dobel!",
 	}, true)
 	var dupBody map[string]string
 	_ = json.NewDecoder(dupRes.Body).Decode(&dupBody)
@@ -240,7 +288,6 @@ func TestPublicationHappyPathAndDoubleUploadConflict(t *testing.T) {
 		t.Fatalf("expected 409 PUBLICATION_ALREADY_ACTIVE, got status=%d body=%+v", dupRes.StatusCode, dupBody)
 	}
 
-	// Lepas blokir unggahan dan tunggu hingga published
 	close(holdUpload)
 	finalPub := pollUntilTerminal(t, client, baseURL, cookiePair, queued.ID)
 	if finalPub.Status != library.PublicationStatusPublished {
@@ -262,9 +309,11 @@ func TestPublicationHappyPathAndDoubleUploadConflict(t *testing.T) {
 
 func TestPublicationErrorFromInstagramAndSanitization(t *testing.T) {
 	const accountID = "17841400001234567"
-	const secretToken = "EAA_DO_NOT_LEAK_IN_DB_OR_RESPONSE"
+	const secretToken = "DUMMY_DO_NOT_LEAK_IN_DB_OR_RESPONSE"
 
 	repo := newInMemoryStore()
+	cipher := newTestCipher(t)
+	account := seedSocialAccount(t, repo, cipher, accountID, "akun_err", secretToken)
 	content, asset := seedReadyContentWithVideo(t, repo, "video/mp4", 12, true)
 	runner, _ := dsl.NewRunnerFromEnv()
 
@@ -295,13 +344,9 @@ func TestPublicationErrorFromInstagramAndSanitization(t *testing.T) {
 		RuploadBaseURL:  graphSrv.URL,
 		PollInterval:    5 * time.Millisecond,
 		MaxPollAttempts: 3,
-		Getenv: mapEnv(map[string]string{
-			"INSTAGRAM_TEST_ACCOUNT_ID":   accountID,
-			"INSTAGRAM_TEST_ACCESS_TOKEN": secretToken,
-		}),
 	})
 
-	srv := httptest.NewServer(httpapi.NewRouterWithInstagram(repo, runner, newTestAuthController(), fakeDrive, igClient))
+	srv := httptest.NewServer(httpapi.NewRouterWithServices(repo, runner, newTestAuthController(), fakeDrive, igClient, cipher))
 	defer srv.Close()
 	client := srv.Client()
 	baseURL := srv.URL
@@ -309,8 +354,9 @@ func TestPublicationErrorFromInstagramAndSanitization(t *testing.T) {
 	cookiePair, csrfToken := mustAuthSession(t, baseURL, client)
 
 	raw, _ := json.Marshal(map[string]any{
-		"platform": "instagram",
-		"asset_id": asset.ID,
+		"platform":   "instagram",
+		"asset_id":   asset.ID,
+		"account_id": account.ID,
 	})
 	req, _ := http.NewRequest(http.MethodPost, baseURL+"/api/v1/contents/"+content.ID+"/publications", bytes.NewReader(raw))
 	req.Header.Set("Content-Type", "application/json")
@@ -340,13 +386,13 @@ func TestPublicationErrorFromInstagramAndSanitization(t *testing.T) {
 func TestPublicationGuardrailsAuthCSRFFailClosedAndNotReady(t *testing.T) {
 	repo := newInMemoryStore()
 	runner, _ := dsl.NewRunnerFromEnv()
+	validCipher := newTestCipher(t)
 
-	// 1. Fail closed when IG env is empty (nil igClient)
-	srvUnconfigured := httptest.NewServer(httpapi.NewRouterWithInstagram(repo, runner, newTestAuthController(), nil, nil))
+	// 1. Fail closed when TOKEN_ENCRYPTION_KEY is missing (nil secretCipher)
+	srvUnconfigured := httptest.NewServer(httpapi.NewRouterWithServices(repo, runner, newTestAuthController(), nil, nil, nil))
 	defer srvUnconfigured.Close()
 	client := srvUnconfigured.Client()
 
-	// 1a. Unauthenticated -> 401
 	unauthReq, _ := http.NewRequest(http.MethodPost, srvUnconfigured.URL+"/api/v1/contents/11111111-1111-4111-8111-111111111111/publications", bytes.NewBufferString(`{}`))
 	unauthRes, _ := client.Do(unauthReq)
 	unauthRes.Body.Close()
@@ -362,9 +408,13 @@ func TestPublicationGuardrailsAuthCSRFFailClosedAndNotReady(t *testing.T) {
 
 	cookiePair, csrfToken := mustAuthSession(t, srvUnconfigured.URL, client)
 	readyContent, readyAsset := seedReadyContentWithVideo(t, repo, "video/mp4", 100, true)
+	account := seedSocialAccount(t, repo, validCipher, "123456", "akun_guard", "dummy-tok")
 
-	// 1b. Missing CSRF -> 403
-	raw, _ := json.Marshal(map[string]any{"platform": "instagram", "asset_id": readyAsset.ID})
+	raw, _ := json.Marshal(map[string]any{
+		"platform":   "instagram",
+		"asset_id":   readyAsset.ID,
+		"account_id": account.ID,
+	})
 	noCsrfReq, _ := http.NewRequest(http.MethodPost, srvUnconfigured.URL+"/api/v1/contents/"+readyContent.ID+"/publications", bytes.NewReader(raw))
 	noCsrfReq.Header.Set("Content-Type", "application/json")
 	noCsrfReq.Header.Set("Cookie", cookiePair)
@@ -375,7 +425,6 @@ func TestPublicationGuardrailsAuthCSRFFailClosedAndNotReady(t *testing.T) {
 		t.Fatalf("expected 403 without CSRF, got %d", noCsrfRes.StatusCode)
 	}
 
-	// 1c. Empty Instagram token -> 503 INSTAGRAM_NOT_CONFIGURED
 	failClosedReq, _ := http.NewRequest(http.MethodPost, srvUnconfigured.URL+"/api/v1/contents/"+readyContent.ID+"/publications", bytes.NewReader(raw))
 	failClosedReq.Header.Set("Content-Type", "application/json")
 	failClosedReq.Header.Set("Cookie", cookiePair)
@@ -385,23 +434,21 @@ func TestPublicationGuardrailsAuthCSRFFailClosedAndNotReady(t *testing.T) {
 	var fcBody map[string]string
 	_ = json.NewDecoder(failClosedRes.Body).Decode(&fcBody)
 	failClosedRes.Body.Close()
-	if failClosedRes.StatusCode != http.StatusServiceUnavailable || fcBody["code"] != "INSTAGRAM_NOT_CONFIGURED" {
-		t.Fatalf("expected 503 INSTAGRAM_NOT_CONFIGURED, got status=%d body=%+v", failClosedRes.StatusCode, fcBody)
+	if failClosedRes.StatusCode != http.StatusServiceUnavailable || fcBody["code"] != "SOCIAL_ACCOUNTS_NOT_CONFIGURED" {
+		t.Fatalf("expected 503 SOCIAL_ACCOUNTS_NOT_CONFIGURED, got status=%d body=%+v", failClosedRes.StatusCode, fcBody)
 	}
 
-	// 2. Configured Instagram client, test non-ready / wrong asset / non-video guardrails
-	igClient := instagram.NewClient(instagram.Options{
-		Getenv: mapEnv(map[string]string{
-			"INSTAGRAM_TEST_ACCOUNT_ID":   "123",
-			"INSTAGRAM_TEST_ACCESS_TOKEN": "tok",
-		}),
-	})
-	srvReady := httptest.NewServer(httpapi.NewRouterWithInstagram(repo, runner, newTestAuthController(), nil, igClient))
+	// 2. Valid encryption key guardrails
+	srvReady := httptest.NewServer(httpapi.NewRouterWithServices(repo, runner, newTestAuthController(), nil, nil, validCipher))
 	defer srvReady.Close()
 	cookie2, csrf2 := mustAuthSession(t, srvReady.URL, srvReady.Client())
 
-	doPost := func(contentID string, assetID string) (int, map[string]string) {
-		b, _ := json.Marshal(map[string]any{"platform": "instagram", "asset_id": assetID})
+	doPost := func(contentID string, assetID string, accountID string) (int, map[string]string) {
+		b, _ := json.Marshal(map[string]any{
+			"platform":   "instagram",
+			"asset_id":   assetID,
+			"account_id": accountID,
+		})
 		req, _ := http.NewRequest(http.MethodPost, srvReady.URL+"/api/v1/contents/"+contentID+"/publications", bytes.NewReader(b))
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Cookie", cookie2)
@@ -417,18 +464,18 @@ func TestPublicationGuardrailsAuthCSRFFailClosedAndNotReady(t *testing.T) {
 		return res.StatusCode, out
 	}
 
-	// 2a. Content belum lolos validasi (perlu_perbaikan) -> 409 CONTENT_NOT_READY_TO_PUBLISH
+	// 2a. Content belum lolos validasi -> 409 CONTENT_NOT_READY_TO_PUBLISH
 	failedContent, failedAsset := seedReadyContentWithVideo(t, repo, "video/mp4", 100, false)
-	if st, body := doPost(failedContent.ID, failedAsset.ID); st != http.StatusConflict || body["code"] != "CONTENT_NOT_READY_TO_PUBLISH" {
+	if st, body := doPost(failedContent.ID, failedAsset.ID, account.ID); st != http.StatusConflict || body["code"] != "CONTENT_NOT_READY_TO_PUBLISH" {
 		t.Fatalf("expected 409 CONTENT_NOT_READY_TO_PUBLISH, got status=%d body=%+v", st, body)
 	}
 
 	// 2b. Asset milik naskah lain -> 404 ASSET_NOT_FOUND
-	if st, body := doPost(readyContent.ID, failedAsset.ID); st != http.StatusNotFound || body["code"] != "ASSET_NOT_FOUND" {
+	if st, body := doPost(readyContent.ID, failedAsset.ID, account.ID); st != http.StatusNotFound || body["code"] != "ASSET_NOT_FOUND" {
 		t.Fatalf("expected 404 ASSET_NOT_FOUND, got status=%d body=%+v", st, body)
 	}
 
-	// 2c. Asset bertipe non-video (mis. image/png) -> 400 INVALID_ASSET_TYPE
+	// 2c. Asset non-video -> 400 INVALID_ASSET_TYPE
 	size := int64(50)
 	nonVideoLinked, _ := repo.LinkContentAsset(context.Background(), readyContent.ID, library.LinkDriveAssetInput{
 		DriveFileID:   "drive_thumb_png",
@@ -437,7 +484,12 @@ func TestPublicationGuardrailsAuthCSRFFailClosedAndNotReady(t *testing.T) {
 		MimeType:      "image/png",
 		FileSizeBytes: &size,
 	}, readyContent.Version)
-	if st, body := doPost(readyContent.ID, nonVideoLinked.ID); st != http.StatusBadRequest || body["code"] != "INVALID_ASSET_TYPE" {
+	if st, body := doPost(readyContent.ID, nonVideoLinked.ID, account.ID); st != http.StatusBadRequest || body["code"] != "INVALID_ASSET_TYPE" {
 		t.Fatalf("expected 400 INVALID_ASSET_TYPE, got status=%d body=%+v", st, body)
+	}
+
+	// 2d. Unknown account_id -> 404 SOCIAL_ACCOUNT_NOT_FOUND
+	if st, body := doPost(readyContent.ID, readyAsset.ID, "99999999-9999-4999-8999-999999999999"); st != http.StatusNotFound || body["code"] != "SOCIAL_ACCOUNT_NOT_FOUND" {
+		t.Fatalf("expected 404 SOCIAL_ACCOUNT_NOT_FOUND, got status=%d body=%+v", st, body)
 	}
 }

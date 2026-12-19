@@ -1076,6 +1076,167 @@ func (r *Repository) GetDashboardSummary(ctx context.Context, workspaceID string
 	return summary, nil
 }
 
+func (r *Repository) ListSocialAccounts(ctx context.Context) ([]SocialAccount, error) {
+	pool, err := r.provider.GetReadyPool(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	const query = `
+		SELECT
+			id::text,
+			platform::text,
+			external_account_id,
+			COALESCE(NULLIF(display_name, ''), account_handle, external_account_id),
+			status,
+			created_at,
+			updated_at
+		FROM social_accounts
+		ORDER BY created_at DESC, id DESC
+	`
+	rows, err := pool.Query(ctx, query)
+	if err != nil {
+		return nil, fmt.Errorf("library.ListSocialAccounts: %w", err)
+	}
+	defer rows.Close()
+
+	items := make([]SocialAccount, 0)
+	for rows.Next() {
+		item, scanErr := scanSocialAccount(rows)
+		if scanErr != nil {
+			return nil, fmt.Errorf("library.ListSocialAccounts.Scan: %w", scanErr)
+		}
+		items = append(items, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("library.ListSocialAccounts.Rows: %w", err)
+	}
+	return items, nil
+}
+
+func (r *Repository) CreateSocialAccount(ctx context.Context, input CreateSocialAccountInput) (SocialAccount, error) {
+	platform, err := ValidatePublicationPlatform(input.Platform)
+	if err != nil {
+		return SocialAccount{}, err
+	}
+	extID := strings.TrimSpace(input.ExternalAccountID)
+	displayName := strings.TrimSpace(input.DisplayName)
+	if extID == "" || displayName == "" || len(input.TokenCiphertext) == 0 || len(input.TokenNonce) == 0 {
+		return SocialAccount{}, fmtInvalidInput("data akun sosial media tidak lengkap")
+	}
+
+	pool, err := r.provider.GetReadyPool(ctx)
+	if err != nil {
+		return SocialAccount{}, err
+	}
+
+	const query = `
+		INSERT INTO social_accounts (
+			workspace_id,
+			platform,
+			account_handle,
+			display_name,
+			external_account_id,
+			token_ciphertext,
+			token_nonce,
+			encrypted_access_token,
+			status,
+			is_active
+		)
+		VALUES (
+			$1::uuid,
+			$2::platform_type,
+			$3,
+			$3,
+			$4,
+			$5,
+			$6,
+			NULL,
+			'active',
+			TRUE
+		)
+		RETURNING
+			id::text,
+			platform::text,
+			external_account_id,
+			COALESCE(NULLIF(display_name, ''), account_handle, external_account_id),
+			status,
+			created_at,
+			updated_at
+	`
+	item, err := scanSocialAccount(pool.QueryRow(
+		ctx,
+		query,
+		DefaultWorkspaceID,
+		platform,
+		displayName,
+		extID,
+		input.TokenCiphertext,
+		input.TokenNonce,
+	))
+	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+			return SocialAccount{}, ErrSocialAccountAlreadyExists
+		}
+		return SocialAccount{}, fmt.Errorf("library.CreateSocialAccount: %w", err)
+	}
+	return item, nil
+}
+
+func (r *Repository) DisableSocialAccount(ctx context.Context, id string) (SocialAccount, error) {
+	if !IsValidUUID(id) {
+		return SocialAccount{}, fmtInvalidInput("id akun sosial media tidak valid")
+	}
+
+	pool, err := r.provider.GetReadyPool(ctx)
+	if err != nil {
+		return SocialAccount{}, err
+	}
+
+	const query = `
+		UPDATE social_accounts
+		SET
+			status = 'disabled',
+			is_active = FALSE,
+			token_ciphertext = NULL,
+			token_nonce = NULL,
+			encrypted_access_token = NULL,
+			updated_at = NOW()
+		WHERE id = $1::uuid
+		RETURNING
+			id::text,
+			platform::text,
+			external_account_id,
+			COALESCE(NULLIF(display_name, ''), account_handle, external_account_id),
+			status,
+			created_at,
+			updated_at
+	`
+	item, err := scanSocialAccount(pool.QueryRow(ctx, query, strings.TrimSpace(id)))
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return SocialAccount{}, ErrSocialAccountNotFound
+		}
+		return SocialAccount{}, fmt.Errorf("library.DisableSocialAccount: %w", err)
+	}
+	return item, nil
+}
+
+func scanSocialAccount(scanner SQLRow) (SocialAccount, error) {
+	var item SocialAccount
+	err := scanner.Scan(
+		&item.ID,
+		&item.Platform,
+		&item.ExternalAccountID,
+		&item.DisplayName,
+		&item.Status,
+		&item.CreatedAt,
+		&item.UpdatedAt,
+	)
+	return item, err
+}
+
 func (r *Repository) CreatePublication(
 	ctx context.Context,
 	contentID string,
@@ -1086,6 +1247,9 @@ func (r *Repository) CreatePublication(
 	}
 	if !IsValidUUID(input.AssetID) {
 		return QueuedPublicationContext{}, fmtInvalidInput("asset_id harus berformat UUID yang valid")
+	}
+	if !IsValidUUID(input.AccountID) {
+		return QueuedPublicationContext{}, fmtInvalidInput("account_id harus berformat UUID yang valid")
 	}
 	platform, err := ValidatePublicationPlatform(input.Platform)
 	if err != nil {
@@ -1160,13 +1324,39 @@ func (r *Repository) CreatePublication(
 		return QueuedPublicationContext{}, ErrAssetNotVideo
 	}
 
+	const accountQuery = `
+		SELECT external_account_id, status, token_ciphertext, token_nonce
+		FROM social_accounts
+		WHERE id = $1::uuid
+		  AND platform = $2::platform_type
+	`
+	var externalAccountID string
+	var accountStatus string
+	var tokenCiphertext []byte
+	var tokenNonce []byte
+	if err := tx.QueryRow(ctx, accountQuery, strings.TrimSpace(input.AccountID), platform).Scan(
+		&externalAccountID,
+		&accountStatus,
+		&tokenCiphertext,
+		&tokenNonce,
+	); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return QueuedPublicationContext{}, ErrSocialAccountNotFound
+		}
+		return QueuedPublicationContext{}, fmt.Errorf("library.CreatePublication.CheckAccount: %w", err)
+	}
+	if accountStatus != SocialAccountStatusActive || len(tokenCiphertext) == 0 || len(tokenNonce) == 0 {
+		return QueuedPublicationContext{}, ErrSocialAccountDisabled
+	}
+
 	const insertQuery = `
-		INSERT INTO publications (master_content_id, drive_asset_id, platform, status)
-		VALUES ($1::uuid, $2::uuid, $3, 'queued')
+		INSERT INTO publications (master_content_id, drive_asset_id, social_account_id, platform, status)
+		VALUES ($1::uuid, $2::uuid, $3::uuid, $4, 'queued')
 		RETURNING
 			id::text,
 			master_content_id::text,
 			drive_asset_id::text,
+			social_account_id::text,
 			platform,
 			status,
 			container_id,
@@ -1176,7 +1366,14 @@ func (r *Repository) CreatePublication(
 			created_at,
 			updated_at
 	`
-	pub, err := scanPublication(tx.QueryRow(ctx, insertQuery, strings.TrimSpace(contentID), strings.TrimSpace(input.AssetID), platform))
+	pub, err := scanPublication(tx.QueryRow(
+		ctx,
+		insertQuery,
+		strings.TrimSpace(contentID),
+		strings.TrimSpace(input.AssetID),
+		strings.TrimSpace(input.AccountID),
+		platform,
+	))
 	if err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
@@ -1190,10 +1387,13 @@ func (r *Repository) CreatePublication(
 	}
 
 	return QueuedPublicationContext{
-		Publication:   pub,
-		DriveFileID:   driveFileID,
-		FileSizeBytes: fileSizeBytes,
-		MimeType:      mimeType,
+		Publication:       pub,
+		DriveFileID:       driveFileID,
+		FileSizeBytes:     fileSizeBytes,
+		MimeType:          mimeType,
+		ExternalAccountID: externalAccountID,
+		TokenCiphertext:   tokenCiphertext,
+		TokenNonce:        tokenNonce,
 	}, nil
 }
 
@@ -1212,6 +1412,7 @@ func (r *Repository) GetPublication(ctx context.Context, id string) (Publication
 			id::text,
 			master_content_id::text,
 			drive_asset_id::text,
+			social_account_id::text,
 			platform,
 			status,
 			container_id,
@@ -1319,6 +1520,7 @@ func scanPublication(scanner SQLRow) (Publication, error) {
 		&item.ID,
 		&item.MasterContentID,
 		&item.DriveAssetID,
+		&item.SocialAccountID,
 		&item.Platform,
 		&item.Status,
 		&item.ContainerID,
