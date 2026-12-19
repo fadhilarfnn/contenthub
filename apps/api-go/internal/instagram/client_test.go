@@ -313,3 +313,147 @@ func TestInstagramClientRejectsUntrustedUploadURIAndProcessingError(t *testing.T
 		t.Fatalf("token leaked in processing error: %q", pubErr.Message)
 	}
 }
+
+func TestInstagramClientHandlesRuploadDebugInfoAndNonJSONErrors(t *testing.T) {
+	const accountID = "17841400001234567"
+	const secretToken = "EAA_RUPLOAD_SECRET_TOKEN_XYZ"
+	const containerID = "17910503208559999"
+
+	var mode atomic.Int32
+	var ruploadSrv *httptest.Server
+	ruploadSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		if mode.Load() == 0 {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"debug_info": map[string]any{
+					"type":      "ProcessingFailedError",
+					"message":   "Invalid offset or file_size echoing " + secretToken,
+					"retriable": false,
+				},
+				"fbtrace_id": "AbC123Trace",
+			})
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte("NON_JSON_ERROR token=" + secretToken + " " + strings.Repeat("x", 260)))
+	}))
+	defer ruploadSrv.Close()
+
+	graphSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":  containerID,
+			"uri": ruploadSrv.URL + "/ig-api-upload/v22.0/" + containerID,
+		})
+	}))
+	defer graphSrv.Close()
+
+	client := instagram.NewClient(instagram.Options{
+		GraphBaseURL:    graphSrv.URL,
+		RuploadBaseURL:  ruploadSrv.URL,
+		PollInterval:    5 * time.Millisecond,
+		MaxPollAttempts: 3,
+		Getenv: func(k string) string {
+			if k == "INSTAGRAM_TEST_ACCOUNT_ID" {
+				return accountID
+			}
+			if k == "INSTAGRAM_TEST_ACCESS_TOKEN" {
+				return secretToken
+			}
+			return ""
+		},
+	})
+
+	var logBuf bytes.Buffer
+	origOut := log.Writer()
+	log.SetOutput(&logBuf)
+	defer log.SetOutput(origOut)
+
+	// 1. JSON debug_info 400 response
+	mode.Store(0)
+	videoData := []byte("0123456789abcdef")
+	_, err := client.PublishReel(context.Background(), instagram.PublishReelInput{
+		VideoStream: bytes.NewReader(videoData),
+		FileSize:    int64(len(videoData)),
+	}, nil)
+	var pubErr *instagram.PublishError
+	if !errors.As(err, &pubErr) {
+		t.Fatalf("expected *instagram.PublishError, got %T: %v", err, err)
+	}
+	if pubErr.Step != "upload_video" {
+		t.Fatalf("expected step=upload_video, got %q", pubErr.Step)
+	}
+	if !strings.Contains(pubErr.Message, "Invalid offset or file_size") {
+		t.Fatalf("expected debug_info.message in PublishError.Message, got %q", pubErr.Message)
+	}
+	if strings.Contains(pubErr.Message, secretToken) {
+		t.Fatalf("token leaked in PublishError.Message: %q", pubErr.Message)
+	}
+	if pubErr.Code != "IG_RUPLOAD_ProcessingFailedError" {
+		t.Fatalf("expected code IG_RUPLOAD_ProcessingFailedError, got %q", pubErr.Code)
+	}
+
+	loggedJSON := logBuf.String()
+	for _, mustContain := range []string{
+		"http_status=400",
+		`content_type="application/json"`,
+		`debug_type="ProcessingFailedError"`,
+		`debug_message="Invalid offset or file_size echoing [REDACTED]"`,
+		"retriable=false",
+		`fbtrace_id="AbC123Trace"`,
+		"file_size=16",
+		`header_offset="0"`,
+		`header_file_size="16"`,
+	} {
+		if !strings.Contains(loggedJSON, mustContain) {
+			t.Fatalf("expected log to contain %s, got:\n%s", mustContain, loggedJSON)
+		}
+	}
+	if strings.Contains(loggedJSON, secretToken) {
+		t.Fatalf("token leaked in JSON error log:\n%s", loggedJSON)
+	}
+
+	// 2. Non-JSON 400 response (>250 chars) truncated to 200 chars and redacted
+	logBuf.Reset()
+	mode.Store(1)
+	_, err = client.PublishReel(context.Background(), instagram.PublishReelInput{
+		VideoStream: bytes.NewReader(videoData),
+		FileSize:    int64(len(videoData)),
+	}, nil)
+	if !errors.As(err, &pubErr) || pubErr.Step != "upload_video" || pubErr.Code != "IG_HTTP_400" {
+		t.Fatalf("expected upload_video IG_HTTP_400 for non-JSON error, got %v", err)
+	}
+
+	loggedRaw := logBuf.String()
+	for _, mustContain := range []string{
+		"http_status=400",
+		`content_type="text/plain; charset=utf-8"`,
+		`raw_body_snippet="NON_JSON_ERROR token=[REDACTED]`,
+		"file_size=16",
+	} {
+		if !strings.Contains(loggedRaw, mustContain) {
+			t.Fatalf("expected non-JSON log to contain %s, got:\n%s", mustContain, loggedRaw)
+		}
+	}
+	if strings.Contains(loggedRaw, secretToken) {
+		t.Fatalf("token leaked in non-JSON error log:\n%s", loggedRaw)
+	}
+
+	const snippetKey = `raw_body_snippet="`
+	start := strings.Index(loggedRaw, snippetKey)
+	if start == -1 {
+		t.Fatalf("raw_body_snippet missing in log:\n%s", loggedRaw)
+	}
+	rest := loggedRaw[start+len(snippetKey):]
+	end := strings.Index(rest, `"`)
+	if end == -1 {
+		t.Fatalf("raw_body_snippet closing quote missing in log:\n%s", loggedRaw)
+	}
+	snippet := rest[:end]
+	if len([]rune(snippet)) != 200 {
+		t.Fatalf("expected non-JSON snippet truncated to 200 chars, got %d chars: %q", len([]rune(snippet)), snippet)
+	}
+}

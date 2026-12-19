@@ -355,6 +355,13 @@ func (c *Client) OpenFileMedia(ctx context.Context, fileID string) (io.ReadClose
 	} else if resp.ContentLength > 0 {
 		sizeBytes = resp.ContentLength
 	}
+	log.Printf(
+		"[contenthub-drive] media stream opened: http_status=%d drive_has_content_length=%t drive_content_length=%d resolved_size_bytes=%d",
+		resp.StatusCode,
+		resp.ContentLength >= 0,
+		resp.ContentLength,
+		sizeBytes,
+	)
 	return resp.Body, sizeBytes, nil
 }
 

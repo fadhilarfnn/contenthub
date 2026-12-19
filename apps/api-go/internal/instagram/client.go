@@ -303,12 +303,23 @@ func (c *Client) uploadVideoStream(
 			Message: "Gagal menyiapkan permintaan unggah video ke Instagram.",
 		}
 	}
+	offsetVal := "0"
+	fileSizeVal := strconv.FormatInt(fileSize, 10)
+
 	req.ContentLength = fileSize
 	req.Header.Set("Authorization", "OAuth "+token)
-	req.Header.Set("offset", "0")
-	req.Header.Set("file_size", strconv.FormatInt(fileSize, 10))
+	req.Header.Set("offset", offsetVal)
+	req.Header.Set("file_size", fileSizeVal)
 	req.Header.Set("Content-Type", "application/octet-stream")
 	req.Header.Set("Accept", "application/json")
+
+	log.Printf(
+		"[contenthub-instagram] uploading video stream: file_size=%d header_offset=%q header_file_size=%q content_length=%d",
+		fileSize,
+		offsetVal,
+		fileSizeVal,
+		req.ContentLength,
+	)
 
 	// Hilangkan timeout tetap 30s saat streaming biner; batas waktu dikontrol oleh ctx.
 	streamClient := *c.httpClient
@@ -327,7 +338,15 @@ func (c *Client) uploadVideoStream(
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodySize))
-		return handleMetaHTTPError("upload_video", resp.StatusCode, errBody, token)
+		return handleRuploadHTTPError(
+			resp.StatusCode,
+			resp.Header.Get("Content-Type"),
+			errBody,
+			token,
+			fileSize,
+			offsetVal,
+			fileSizeVal,
+		)
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxAPIResponseSize))
 	return nil
@@ -530,7 +549,131 @@ type metaErrorPayload struct {
 		Type         string `json:"type"`
 		Code         int    `json:"code"`
 		ErrorSubcode int    `json:"error_subcode"`
+		FBTraceID    string `json:"fbtrace_id"`
 	} `json:"error"`
+}
+
+type ruploadErrorPayload struct {
+	DebugInfo *struct {
+		Type      string `json:"type"`
+		Message   string `json:"message"`
+		Retriable *bool  `json:"retriable"`
+	} `json:"debug_info"`
+	FBTraceID string `json:"fbtrace_id"`
+	Error     *struct {
+		Message      string `json:"message"`
+		Type         string `json:"type"`
+		Code         int    `json:"code"`
+		ErrorSubcode int    `json:"error_subcode"`
+		FBTraceID    string `json:"fbtrace_id"`
+	} `json:"error"`
+}
+
+func handleRuploadHTTPError(
+	statusCode int,
+	contentType string,
+	body []byte,
+	token string,
+	fileSize int64,
+	headerOffset string,
+	headerFileSize string,
+) *PublishError {
+	respCT := strings.TrimSpace(contentType)
+
+	var ruploadErr ruploadErrorPayload
+	jsonErr := json.Unmarshal(body, &ruploadErr)
+
+	if jsonErr == nil && ruploadErr.DebugInfo != nil {
+		debugType := strings.TrimSpace(ruploadErr.DebugInfo.Type)
+		debugMsg := sanitizeErrorMessage(ruploadErr.DebugInfo.Message, token)
+		retriableStr := "unknown"
+		if ruploadErr.DebugInfo.Retriable != nil {
+			retriableStr = strconv.FormatBool(*ruploadErr.DebugInfo.Retriable)
+		}
+		fbTraceID := strings.TrimSpace(ruploadErr.FBTraceID)
+
+		log.Printf(
+			"[contenthub-instagram] request failed: step=upload_video http_status=%d content_type=%q debug_type=%q debug_message=%q retriable=%s fbtrace_id=%q file_size=%d header_offset=%q header_file_size=%q",
+			statusCode,
+			respCT,
+			debugType,
+			debugMsg,
+			retriableStr,
+			fbTraceID,
+			fileSize,
+			headerOffset,
+			headerFileSize,
+		)
+
+		code := fmt.Sprintf("IG_HTTP_%d", statusCode)
+		if debugType != "" {
+			code = "IG_RUPLOAD_" + debugType
+		}
+		msg := debugMsg
+		if msg == "" {
+			msg = "Gagal mengunggah biner video ke server unggah Instagram."
+		}
+		return &PublishError{
+			Step:    "upload_video",
+			Code:    code,
+			Message: msg,
+		}
+	}
+
+	if jsonErr == nil && ruploadErr.Error != nil && (ruploadErr.Error.Code != 0 || strings.TrimSpace(ruploadErr.Error.Message) != "") {
+		fbTraceID := strings.TrimSpace(ruploadErr.FBTraceID)
+		if fbTraceID == "" {
+			fbTraceID = strings.TrimSpace(ruploadErr.Error.FBTraceID)
+		}
+		log.Printf(
+			"[contenthub-instagram] request failed: step=upload_video http_status=%d content_type=%q fbtrace_id=%q file_size=%d header_offset=%q header_file_size=%q",
+			statusCode,
+			respCT,
+			fbTraceID,
+			fileSize,
+			headerOffset,
+			headerFileSize,
+		)
+		return handleMetaHTTPError("upload_video", statusCode, body, token)
+	}
+
+	rawSnippet := sanitizeBodySnippet(string(body), token, 200)
+	fbTraceID := ""
+	if jsonErr == nil {
+		fbTraceID = strings.TrimSpace(ruploadErr.FBTraceID)
+	}
+	log.Printf(
+		"[contenthub-instagram] request failed: step=upload_video http_status=%d content_type=%q raw_body_snippet=%q fbtrace_id=%q file_size=%d header_offset=%q header_file_size=%q",
+		statusCode,
+		respCT,
+		rawSnippet,
+		fbTraceID,
+		fileSize,
+		headerOffset,
+		headerFileSize,
+	)
+
+	return &PublishError{
+		Step:    "upload_video",
+		Code:    fmt.Sprintf("IG_HTTP_%d", statusCode),
+		Message: "Gagal mengunggah biner video ke server unggah Instagram.",
+	}
+}
+
+func sanitizeBodySnippet(raw string, token string, maxChars int) string {
+	cleaned := strings.TrimSpace(raw)
+	if cleaned == "" {
+		return ""
+	}
+	if token != "" {
+		cleaned = strings.ReplaceAll(cleaned, token, "[REDACTED]")
+	}
+	cleaned = strings.Join(strings.Fields(cleaned), " ")
+	runes := []rune(cleaned)
+	if maxChars > 0 && len(runes) > maxChars {
+		return string(runes[:maxChars])
+	}
+	return cleaned
 }
 
 func handleMetaHTTPError(step string, statusCode int, body []byte, token string) *PublishError {
