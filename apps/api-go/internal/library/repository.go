@@ -1146,8 +1146,8 @@ func (r *Repository) CreateSocialAccount(ctx context.Context, input CreateSocial
 		VALUES (
 			$1::uuid,
 			$2::platform_type,
-			$3,
-			$3,
+			LEFT($3::text, 120),
+			$3::text,
 			$4,
 			$5,
 			$6,
