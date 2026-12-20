@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: ContentHub Core API
-  version: 1.5.0
+  version: 1.6.0
   summary: Single Source of Truth REST Contract for ContentHub (Express TypeScript API <-> Vite + React Web Client)
   description: >-
     Kontrak OpenAPI tunggal sesuai Bagian 2 AGENT.md. Backend aktif berjalan di Express (TypeScript) pada port 3000
@@ -1182,6 +1182,8 @@ components:
         display_name: { type: string }
         status:
           $ref: '#/components/schemas/SocialAccountStatus'
+        warning:
+          type: [string, 'null']
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }
 
@@ -1193,6 +1195,7 @@ components:
           $ref: '#/components/schemas/PublicationPlatform'
         external_account_id: { type: string, minLength: 1, maxLength: 128 }
         access_token: { type: string, minLength: 1, format: password }
+        label: { type: string, maxLength: 100 }
 
     PublicationPlatform:
       type: string

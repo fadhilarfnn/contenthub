@@ -43,7 +43,8 @@ func TestInstagramClientValidateAccountHappyPathAndErrors(t *testing.T) {
 	const accountID = "17841400001234567"
 	const secretToken = "DUMMY_VALIDATE_TOKEN_SECRET_111"
 
-	var failMode atomic.Bool
+	var limitFail atomic.Bool
+	var usernameFail atomic.Bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
 			t.Fatalf("expected GET, got %s", r.Method)
@@ -54,17 +55,45 @@ func TestInstagramClientValidateAccountHappyPathAndErrors(t *testing.T) {
 		if r.URL.Query().Get("access_token") != "" {
 			t.Fatalf("token must not be sent in query string")
 		}
+		w.Header().Set("Content-Type", "application/json")
+
+		if strings.HasSuffix(r.URL.Path, "/content_publishing_limit") {
+			if r.URL.Query().Get("fields") != "quota_usage,config" {
+				t.Fatalf("expected fields=quota_usage,config, got %q", r.URL.Query().Get("fields"))
+			}
+			if limitFail.Load() {
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"error": map[string]any{
+						"message":        "Permission denied echoing " + secretToken + " " + strings.Repeat("a", 240),
+						"error_user_msg": "User message echoing " + secretToken,
+						"type":           "OAuthException",
+						"code":           200,
+						"error_subcode":  5258005,
+						"fbtrace_id":     "TraceLimit200",
+					},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []map[string]any{{"quota_usage": 1, "config": map[string]any{"quota_total": 50}}},
+			})
+			return
+		}
+
 		if r.URL.Query().Get("fields") != "username" {
 			t.Fatalf("expected fields=username, got %q", r.URL.Query().Get("fields"))
 		}
-		w.Header().Set("Content-Type", "application/json")
-		if failMode.Load() {
+		if usernameFail.Load() {
 			w.WriteHeader(http.StatusBadRequest)
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"error": map[string]any{
-					"message": "Invalid OAuth token echoing " + secretToken,
-					"type":    "OAuthException",
-					"code":    190,
+					"message":        "Username blocked echoing " + secretToken,
+					"error_user_msg": "Cannot read username " + secretToken,
+					"type":           "OAuthException",
+					"code":           200,
+					"error_subcode":  5258005,
+					"fbtrace_id":     "TraceUser5258005",
 				},
 			})
 			return
@@ -79,27 +108,71 @@ func TestInstagramClientValidateAccountHappyPathAndErrors(t *testing.T) {
 	client := instagram.NewClient(instagram.Options{GraphBaseURL: srv.URL})
 	creds := instagram.Credentials{AccountID: accountID, AccessToken: secretToken}
 
+	// 1. Limit OK + username OK
 	profile, err := client.ValidateAccount(context.Background(), creds)
 	if err != nil {
 		t.Fatalf("expected ValidateAccount success, got %v", err)
 	}
-	if profile.Username != "contenthub_creator" || profile.ExternalAccountID != accountID {
+	if !profile.UsernameFetched || profile.Username != "contenthub_creator" || profile.ExternalAccountID != accountID {
 		t.Fatalf("unexpected profile: %+v", profile)
 	}
 
+	// 2. Limit OK + username gagal (code=200 subcode=5258005) -> tetap sukses, log detail tersensor
 	var logBuf bytes.Buffer
 	origOut := log.Writer()
 	log.SetOutput(&logBuf)
 	defer log.SetOutput(origOut)
 
-	failMode.Store(true)
+	usernameFail.Store(true)
+	profileNoUser, err := client.ValidateAccount(context.Background(), creds)
+	if err != nil {
+		t.Fatalf("expected ValidateAccount to succeed when only username fails, got %v", err)
+	}
+	if profileNoUser.UsernameFetched || profileNoUser.Username != "" || profileNoUser.ExternalAccountID != accountID {
+		t.Fatalf("unexpected fallback profile: %+v", profileNoUser)
+	}
+	loggedUserFail := logBuf.String()
+	for _, must := range []string{
+		"step=fetch_username",
+		"code=200",
+		"subcode=5258005",
+		`fbtrace_id="TraceUser5258005"`,
+		`error_message="Username blocked echoing [REDACTED]"`,
+		`error_user_msg="Cannot read username [REDACTED]"`,
+	} {
+		if !strings.Contains(loggedUserFail, must) {
+			t.Fatalf("expected log to contain %s, got:\n%s", must, loggedUserFail)
+		}
+	}
+	if strings.Contains(loggedUserFail, secretToken) {
+		t.Fatalf("token leaked in fetch_username log:\n%s", loggedUserFail)
+	}
+
+	// 3. Limit gagal -> ditolak dengan pesan netral menyebut langkah & tanpa token
+	logBuf.Reset()
+	limitFail.Store(true)
 	_, err = client.ValidateAccount(context.Background(), creds)
 	var pubErr *instagram.PublishError
-	if !errors.As(err, &pubErr) || pubErr.Code != "IG_API_190" {
-		t.Fatalf("expected IG_API_190, got %v", err)
+	if !errors.As(err, &pubErr) || pubErr.Code != "IG_API_200_5258005" {
+		t.Fatalf("expected IG_API_200_5258005, got %v", err)
 	}
-	if strings.Contains(pubErr.Message, secretToken) || strings.Contains(logBuf.String(), secretToken) {
-		t.Fatalf("token leaked in ValidateAccount error or log")
+	expectedMsg := "Izin Instagram belum memadai untuk langkah validate_account. Cek izin token di Meta."
+	if pubErr.Message != expectedMsg {
+		t.Fatalf("expected neutral message %q, got %q", expectedMsg, pubErr.Message)
+	}
+	loggedLimitFail := logBuf.String()
+	for _, must := range []string{
+		"step=validate_account",
+		`fbtrace_id="TraceLimit200"`,
+		"error_message=",
+		"error_user_msg=",
+	} {
+		if !strings.Contains(loggedLimitFail, must) {
+			t.Fatalf("expected limit failure log to contain %s, got:\n%s", must, loggedLimitFail)
+		}
+	}
+	if strings.Contains(loggedLimitFail, secretToken) || strings.Contains(pubErr.Message, secretToken) {
+		t.Fatalf("token leaked in limit failure error or log")
 	}
 }
 

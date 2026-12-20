@@ -85,6 +85,7 @@ type SocialAccount struct {
 	ExternalAccountID string    `json:"external_account_id"`
 	DisplayName       string    `json:"display_name"`
 	Status            string    `json:"status"`
+	Warning           *string   `json:"warning,omitempty"`
 	CreatedAt         time.Time `json:"created_at"`
 	UpdatedAt         time.Time `json:"updated_at"`
 }

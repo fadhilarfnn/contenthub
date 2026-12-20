@@ -48,6 +48,7 @@ type Credentials struct {
 type AccountProfile struct {
 	ExternalAccountID string
 	Username          string
+	UsernameFetched   bool
 }
 
 type PublishReelInput struct {
@@ -160,11 +161,12 @@ func (c *Client) ValidateAccount(ctx context.Context, creds Credentials) (Accoun
 	}
 	version := c.resolveVersion()
 
-	params := url.Values{}
-	params.Set("fields", "username")
-	endpoint := fmt.Sprintf("%s/%s/%s?%s", c.graphBaseURL, version, url.PathEscape(accountID), params.Encode())
+	// 1. Validasi utama: content_publishing_limit (menguji izin unggah dan kepemilikan akun).
+	limitParams := url.Values{}
+	limitParams.Set("fields", "quota_usage,config")
+	limitEndpoint := fmt.Sprintf("%s/%s/%s/content_publishing_limit?%s", c.graphBaseURL, version, url.PathEscape(accountID), limitParams.Encode())
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	limitReq, err := http.NewRequestWithContext(ctx, http.MethodGet, limitEndpoint, nil)
 	if err != nil {
 		return AccountProfile{}, &PublishError{
 			Step:    "validate_account",
@@ -172,10 +174,10 @@ func (c *Client) ValidateAccount(ctx context.Context, creds Credentials) (Accoun
 			Message: "Gagal menyiapkan permintaan validasi akun Instagram.",
 		}
 	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Accept", "application/json")
+	limitReq.Header.Set("Authorization", "Bearer "+token)
+	limitReq.Header.Set("Accept", "application/json")
 
-	resp, err := c.httpClient.Do(req)
+	limitResp, err := c.httpClient.Do(limitReq)
 	if err != nil {
 		logTransportFailure("validate_account", err)
 		return AccountProfile{}, &PublishError{
@@ -184,42 +186,64 @@ func (c *Client) ValidateAccount(ctx context.Context, creds Credentials) (Accoun
 			Message: "Gagal menghubungi Instagram Graph API saat memvalidasi akun.",
 		}
 	}
-	defer resp.Body.Close()
+	defer limitResp.Body.Close()
 
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodySize))
-		return AccountProfile{}, handleMetaHTTPError("validate_account", resp.StatusCode, errBody, token)
+	if limitResp.StatusCode < 200 || limitResp.StatusCode >= 300 {
+		errBody, _ := io.ReadAll(io.LimitReader(limitResp.Body, maxErrorBodySize))
+		return AccountProfile{}, handleMetaHTTPError("validate_account", limitResp.StatusCode, errBody, token)
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(limitResp.Body, maxAPIResponseSize))
+
+	// 2. Usaha terbaik: ambil username dari profil IG (jika gagal, akun tetap dianggap valid).
+	profile := AccountProfile{
+		ExternalAccountID: accountID,
+		UsernameFetched:   false,
 	}
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxAPIResponseSize))
+	userParams := url.Values{}
+	userParams.Set("fields", "username")
+	userEndpoint := fmt.Sprintf("%s/%s/%s?%s", c.graphBaseURL, version, url.PathEscape(accountID), userParams.Encode())
+
+	userReq, err := http.NewRequestWithContext(ctx, http.MethodGet, userEndpoint, nil)
 	if err != nil {
-		return AccountProfile{}, &PublishError{
-			Step:    "validate_account",
-			Code:    "IG_READ_ERROR",
-			Message: "Gagal membaca respons validasi akun Instagram.",
-		}
+		return profile, nil
+	}
+	userReq.Header.Set("Authorization", "Bearer "+token)
+	userReq.Header.Set("Accept", "application/json")
+
+	userResp, err := c.httpClient.Do(userReq)
+	if err != nil {
+		logTransportFailure("fetch_username", err)
+		return profile, nil
+	}
+	defer userResp.Body.Close()
+
+	if userResp.StatusCode < 200 || userResp.StatusCode >= 300 {
+		errBody, _ := io.ReadAll(io.LimitReader(userResp.Body, maxErrorBodySize))
+		_ = handleMetaHTTPError("fetch_username", userResp.StatusCode, errBody, token)
+		return profile, nil
+	}
+
+	userBody, err := io.ReadAll(io.LimitReader(userResp.Body, maxAPIResponseSize))
+	if err != nil {
+		return profile, nil
 	}
 
 	var payload struct {
 		ID       string `json:"id"`
 		Username string `json:"username"`
 	}
-	if err := json.Unmarshal(body, &payload); err != nil || strings.TrimSpace(payload.Username) == "" {
-		return AccountProfile{}, &PublishError{
-			Step:    "validate_account",
-			Code:    "IG_INVALID_RESPONSE",
-			Message: "Respons Instagram tidak menyertakan username akun yang valid.",
-		}
+	if err := json.Unmarshal(userBody, &payload); err != nil {
+		return profile, nil
 	}
-
-	resolvedID := strings.TrimSpace(payload.ID)
-	if resolvedID == "" {
-		resolvedID = accountID
+	if resolvedID := strings.TrimSpace(payload.ID); resolvedID != "" {
+		profile.ExternalAccountID = resolvedID
 	}
-	return AccountProfile{
-		ExternalAccountID: resolvedID,
-		Username:          strings.TrimSpace(payload.Username),
-	}, nil
+	if username := strings.TrimSpace(payload.Username); username != "" {
+		profile.Username = username
+		profile.UsernameFetched = true
+	}
+	return profile, nil
 }
 
 func (c *Client) PublishReel(
@@ -616,8 +640,10 @@ func (c *Client) publishContainer(
 }
 
 type metaErrorPayload struct {
-	Error struct {
+	FBTraceID string `json:"fbtrace_id"`
+	Error     struct {
 		Message      string `json:"message"`
+		ErrorUserMsg string `json:"error_user_msg"`
 		Type         string `json:"type"`
 		Code         int    `json:"code"`
 		ErrorSubcode int    `json:"error_subcode"`
@@ -761,14 +787,24 @@ func handleMetaHTTPError(step string, statusCode int, body []byte, token string)
 		}
 	}
 
+	fbTraceID := strings.TrimSpace(metaErr.Error.FBTraceID)
+	if fbTraceID == "" {
+		fbTraceID = strings.TrimSpace(metaErr.FBTraceID)
+	}
+	logMetaMsg := sanitizeBodySnippet(metaErr.Error.Message, token, 200)
+	logUserMsg := sanitizeBodySnippet(metaErr.Error.ErrorUserMsg, token, 200)
+
 	// Log terstruktur tanpa token, header Authorization, maupun isi video.
 	log.Printf(
-		"[contenthub-instagram] request failed: step=%s http_status=%d type=%q code=%d subcode=%d",
+		"[contenthub-instagram] request failed: step=%s http_status=%d type=%q code=%d subcode=%d fbtrace_id=%q error_message=%q error_user_msg=%q",
 		step,
 		statusCode,
 		strings.TrimSpace(metaErr.Error.Type),
 		metaErr.Error.Code,
 		metaErr.Error.ErrorSubcode,
+		fbTraceID,
+		logMetaMsg,
+		logUserMsg,
 	)
 
 	msg := "Permintaan ke Instagram API gagal."
@@ -776,7 +812,7 @@ func handleMetaHTTPError(step string, statusCode int, body []byte, token string)
 	case metaErr.Error.Code == 190:
 		msg = "Token akses Instagram tidak valid atau sudah kedaluwarsa."
 	case metaErr.Error.Code == 10 || metaErr.Error.Code == 200:
-		msg = "Izin publikasi Instagram (instagram_content_publish) belum memadai."
+		msg = fmt.Sprintf("Izin Instagram belum memadai untuk langkah %s. Cek izin token di Meta.", step)
 	case metaErr.Error.Code == 9007 && metaErr.Error.ErrorSubcode == 2207026:
 		msg = "Format video tidak didukung oleh Instagram Reels (pastikan MP4 H.264/AAC dengan moov atom di depan)."
 	case metaErr.Error.Code == 4 || metaErr.Error.Code == 17 || metaErr.Error.Code == 32 || metaErr.Error.Code == 613:

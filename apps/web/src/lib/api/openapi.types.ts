@@ -128,6 +128,7 @@ export interface ManagedSocialAccount {
   external_account_id: string;
   display_name: string;
   status: SocialAccountStatus;
+  warning?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -136,6 +137,7 @@ export interface CreateSocialAccountRequest {
   platform: PublicationPlatform;
   external_account_id: string;
   access_token: string;
+  label?: string;
 }
 
 export type PublicationStatus = 'queued' | 'processing' | 'published' | 'failed';

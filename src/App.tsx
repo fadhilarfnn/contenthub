@@ -323,7 +323,7 @@ export function App(): React.ReactElement {
 
         <footer className="px-6 py-4 border-t border-slate-200 bg-white text-xs text-slate-500 flex flex-wrap items-center justify-between gap-4">
           <span>ContentHub · Vite + React · Go / Express API · Rust DSL · PostgreSQL</span>
-          <span>Kontrak Tunggal: contracts/openapi.yaml v1.5.0 · contracts/dsl-rules/*.json</span>
+          <span>Kontrak Tunggal: contracts/openapi.yaml v1.6.0 · contracts/dsl-rules/*.json</span>
         </footer>
       </div>
     </div>

@@ -30,6 +30,7 @@ import (
 
 func TestSocialAccountsAuthCSRFFailClosedAndCRUD(t *testing.T) {
 	const tokenAlpha = "DUMMY_ACCOUNT_TOKEN_ALPHA_777"
+	const tokenNoUser = "DUMMY_ACCOUNT_TOKEN_NOUSER_555"
 	const tokenBad = "DUMMY_ACCOUNT_TOKEN_BAD_888"
 
 	var logBuf bytes.Buffer
@@ -103,19 +104,46 @@ func TestSocialAccountsAuthCSRFFailClosedAndCRUD(t *testing.T) {
 	igSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		authHdr := r.Header.Get("Authorization")
+		isLimit := strings.HasSuffix(r.URL.Path, "/content_publishing_limit")
+
 		if authHdr == "Bearer "+tokenAlpha {
+			if isLimit {
+				_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]any{{"quota_usage": 0}}})
+				return
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"id":       "17841400001111111",
 				"username": "kreator_alpha",
 			})
 			return
 		}
+		if authHdr == "Bearer "+tokenNoUser {
+			if isLimit {
+				_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]any{{"quota_usage": 2}}})
+				return
+			}
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error": map[string]any{
+					"message":        "Cannot read username echoing " + tokenNoUser,
+					"error_user_msg": "Permission issue",
+					"type":           "OAuthException",
+					"code":           200,
+					"error_subcode":  5258005,
+					"fbtrace_id":     "TraceNoUser1",
+				},
+			})
+			return
+		}
 		w.WriteHeader(http.StatusBadRequest)
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"error": map[string]any{
-				"message": "Invalid token echoing " + tokenBad,
-				"type":    "OAuthException",
-				"code":    190,
+				"message":        "Invalid token echoing " + tokenBad,
+				"error_user_msg": "Check token",
+				"type":           "OAuthException",
+				"code":           200,
+				"error_subcode":  5258005,
+				"fbtrace_id":     "TraceBad1",
 			},
 		})
 	}))
@@ -158,8 +186,10 @@ func TestSocialAccountsAuthCSRFFailClosedAndCRUD(t *testing.T) {
 		"external_account_id": "17841400009999999",
 		"access_token":        tokenBad,
 	})
-	if st != http.StatusBadRequest || !strings.Contains(string(body), "INSTAGRAM_ACCOUNT_VALIDATION_FAILED") {
-		t.Fatalf("expected 400 INSTAGRAM_ACCOUNT_VALIDATION_FAILED, got %d %s", st, string(body))
+	if st != http.StatusBadRequest ||
+		!strings.Contains(string(body), "INSTAGRAM_ACCOUNT_VALIDATION_FAILED") ||
+		!strings.Contains(string(body), "validate_account") {
+		t.Fatalf("expected 400 INSTAGRAM_ACCOUNT_VALIDATION_FAILED mentioning validate_account, got %d %s", st, string(body))
 	}
 	if strings.Contains(string(body), tokenBad) || strings.Contains(logBuf.String(), tokenBad) {
 		t.Fatalf("bad token leaked in response or log")
@@ -232,6 +262,40 @@ func TestSocialAccountsAuthCSRFFailClosedAndCRUD(t *testing.T) {
 
 	if strings.Contains(logBuf.String(), tokenAlpha) {
 		t.Fatalf("token alpha leaked into server log")
+	}
+
+	// 2f. Limit OK + username gagal + label diisi -> tersimpan dengan label dan warning
+	st, labelBody := doJSON(http.MethodPost, "/api/v1/social-accounts", map[string]any{
+		"platform":            "instagram",
+		"external_account_id": "17841400002224567",
+		"access_token":        tokenNoUser,
+		"label":               "Akun Utama Brand",
+	})
+	if st != http.StatusCreated {
+		t.Fatalf("expected 201 for limit OK + username fail with label, got %d %s", st, string(labelBody))
+	}
+	var savedWithLabel library.SocialAccount
+	_ = json.Unmarshal(labelBody, &savedWithLabel)
+	if savedWithLabel.DisplayName != "Akun Utama Brand" || savedWithLabel.Warning == nil || *savedWithLabel.Warning == "" {
+		t.Fatalf("expected display_name=label and warning, got %+v", savedWithLabel)
+	}
+	if strings.Contains(string(labelBody), tokenNoUser) || strings.Contains(logBuf.String(), tokenNoUser) {
+		t.Fatalf("tokenNoUser leaked in response or log")
+	}
+
+	// 2g. Limit OK + username gagal + tanpa label -> tersimpan dengan "Instagram <4 digit terakhir>"
+	st, fallbackBody := doJSON(http.MethodPost, "/api/v1/social-accounts", map[string]any{
+		"platform":            "instagram",
+		"external_account_id": "17841400003339876",
+		"access_token":        tokenNoUser,
+	})
+	if st != http.StatusCreated {
+		t.Fatalf("expected 201 for limit OK + username fail without label, got %d %s", st, string(fallbackBody))
+	}
+	var savedFallback library.SocialAccount
+	_ = json.Unmarshal(fallbackBody, &savedFallback)
+	if savedFallback.DisplayName != "Instagram 9876" || savedFallback.Warning == nil || *savedFallback.Warning == "" {
+		t.Fatalf("expected display_name='Instagram 9876' and warning, got %+v", savedFallback)
 	}
 }
 

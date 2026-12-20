@@ -162,7 +162,7 @@ func (h *Handler) handleHealth(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
 			"service":   "contenthub-api-go",
-			"version":   "1.5.0",
+			"version":   "1.6.0",
 			"status":    "degraded",
 			"database":  "unreachable",
 			"validator": "rust-cli",
@@ -174,7 +174,7 @@ func (h *Handler) handleHealth(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]string{
 		"service":   "contenthub-api-go",
-		"version":   "1.5.0",
+		"version":   "1.6.0",
 		"status":    "ok",
 		"database":  "ok",
 		"validator": "rust-cli",
@@ -615,10 +615,28 @@ func (h *Handler) handleCreateSocialAccount(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
+	displayName := strings.TrimSpace(profile.Username)
+	var warningPtr *string
+	if displayName == "" {
+		if reqInput.Label != "" {
+			displayName = reqInput.Label
+			warn := "Akun tersimpan menggunakan label karena username Instagram tidak dapat diambil otomatis."
+			warningPtr = &warn
+		} else {
+			suffix := reqInput.ExternalAccountID
+			if len(suffix) > 4 {
+				suffix = suffix[len(suffix)-4:]
+			}
+			displayName = "Instagram " + suffix
+			warn := "Akun tersimpan dengan nama sementara karena username Instagram tidak dapat diambil otomatis."
+			warningPtr = &warn
+		}
+	}
+
 	saved, err := h.repo.CreateSocialAccount(r.Context(), library.CreateSocialAccountInput{
 		Platform:          reqInput.Platform,
 		ExternalAccountID: profile.ExternalAccountID,
-		DisplayName:       profile.Username,
+		DisplayName:       displayName,
 		TokenCiphertext:   ciphertext,
 		TokenNonce:        nonce,
 	})
@@ -626,6 +644,7 @@ func (h *Handler) handleCreateSocialAccount(w http.ResponseWriter, r *http.Reque
 		handleRouteError(w, err, "Gagal menyimpan akun sosial media")
 		return
 	}
+	saved.Warning = warningPtr
 
 	writeJSON(w, http.StatusCreated, saved)
 }
@@ -1414,6 +1433,7 @@ type createSocialAccountRequestInput struct {
 	Platform          string
 	ExternalAccountID string
 	AccessToken       string
+	Label             string
 }
 
 func parseCreateSocialAccountRequest(obj map[string]json.RawMessage) (createSocialAccountRequestInput, error) {
@@ -1421,6 +1441,7 @@ func parseCreateSocialAccountRequest(obj map[string]json.RawMessage) (createSoci
 		"platform":            true,
 		"external_account_id": true,
 		"access_token":        true,
+		"label":               true,
 	}); err != nil {
 		return createSocialAccountRequestInput{}, err
 	}
@@ -1455,10 +1476,24 @@ func parseCreateSocialAccountRequest(obj map[string]json.RawMessage) (createSoci
 		return createSocialAccountRequestInput{}, errors.Join(library.ErrInvalidInput, errors.New("access_token wajib diisi"))
 	}
 
+	label := ""
+	if rawLabel, exists := obj["label"]; exists && !isJSONNull(rawLabel) {
+		labelStr, ok := parseJSONString(rawLabel)
+		if !ok {
+			return createSocialAccountRequestInput{}, errors.Join(library.ErrInvalidInput, errors.New("label harus berupa teks"))
+		}
+		trimmedLabel := strings.TrimSpace(labelStr)
+		if utf8.RuneCountInString(trimmedLabel) > 100 {
+			return createSocialAccountRequestInput{}, errors.Join(library.ErrInvalidInput, errors.New("label maksimal 100 karakter"))
+		}
+		label = trimmedLabel
+	}
+
 	return createSocialAccountRequestInput{
 		Platform:          platform,
 		ExternalAccountID: trimmedExtID,
 		AccessToken:       trimmedToken,
+		Label:             label,
 	}, nil
 }
 

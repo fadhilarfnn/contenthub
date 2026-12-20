@@ -41,10 +41,12 @@ export const SocialAccountsSection: React.FC = () => {
   const [loadError, setLoadError] = useState<string | null>(null);
 
   const [externalAccountId, setExternalAccountId] = useState<string>('');
+  const [label, setLabel] = useState<string>('');
   const [accessToken, setAccessToken] = useState<string>('');
   const [saving, setSaving] = useState<boolean>(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [warningNotice, setWarningNotice] = useState<string | null>(null);
 
   const [confirmDisableId, setConfirmDisableId] = useState<string | null>(null);
   const [disablingId, setDisablingId] = useState<string | null>(null);
@@ -81,19 +83,29 @@ export const SocialAccountsSection: React.FC = () => {
     setSaving(true);
     setFormError(null);
     setNotice(null);
+    setWarningNotice(null);
     try {
+      const trimmedLabel = label.trim();
       const created = await createSocialAccount({
         platform: 'instagram',
         external_account_id: trimmedId,
         access_token: trimmedToken,
+        ...(trimmedLabel ? { label: trimmedLabel } : {}),
       });
       // Kosongkan token segera dari state browser setelah berhasil disimpan.
       setAccessToken('');
       setExternalAccountId('');
+      setLabel('');
       setAccounts((prev) => [created, ...prev.filter((item) => item.id !== created.id)]);
+      const formattedName = created.display_name.includes(' ')
+        ? created.display_name
+        : `@${created.display_name}`;
       setNotice(
-        `Akun Instagram @${created.display_name} berhasil diverifikasi dan disimpan terenkripsi.`
+        `Akun Instagram ${formattedName} berhasil diverifikasi dan disimpan terenkripsi.`
       );
+      if (created.warning) {
+        setWarningNotice(created.warning);
+      }
     } catch (err) {
       setFormError(
         formatSocialAccountError(err, 'Gagal memvalidasi atau menyimpan akun Instagram.')
@@ -135,6 +147,16 @@ export const SocialAccountsSection: React.FC = () => {
         </div>
       )}
 
+      {warningNotice && (
+        <div
+          role="status"
+          className="flex items-start gap-2.5 p-3 border border-amber-300 bg-amber-50 text-xs text-amber-950"
+        >
+          <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" aria-hidden="true" />
+          <span>{warningNotice}</span>
+        </div>
+      )}
+
       {/* Form Tambah Akun Instagram */}
       <section className="border border-slate-200 bg-white">
         <div className="px-4 py-3 border-b border-slate-200 bg-slate-50 flex items-center gap-2">
@@ -153,7 +175,7 @@ export const SocialAccountsSection: React.FC = () => {
             </div>
           )}
 
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
             <div className="space-y-1">
               <label
                 htmlFor="ig-external-account-id"
@@ -170,6 +192,26 @@ export const SocialAccountsSection: React.FC = () => {
                 placeholder="Contoh: 17841400001234567"
                 disabled={saving}
                 className="w-full px-3 py-2 text-xs font-mono bg-white border border-slate-300 rounded focus:outline-none focus:border-blue-600 disabled:bg-slate-50"
+              />
+            </div>
+
+            <div className="space-y-1">
+              <label
+                htmlFor="ig-account-label"
+                className="block text-xs font-medium text-slate-800"
+              >
+                Label / Nama Tampilan (opsional)
+              </label>
+              <input
+                id="ig-account-label"
+                type="text"
+                maxLength={100}
+                autoComplete="off"
+                value={label}
+                onChange={(e) => setLabel(e.target.value)}
+                placeholder="Dipakai jika username gagal diambil"
+                disabled={saving}
+                className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded focus:outline-none focus:border-blue-600 disabled:bg-slate-50"
               />
             </div>
 
@@ -264,7 +306,9 @@ export const SocialAccountsSection: React.FC = () => {
                       <div className="min-w-0">
                         <div className="flex flex-wrap items-center gap-2">
                           <span className="text-xs font-semibold text-slate-900">
-                            @{account.display_name}
+                            {account.display_name.includes(' ')
+                              ? account.display_name
+                              : `@${account.display_name}`}
                           </span>
                           <span className="px-2 py-0.5 text-[10px] font-mono uppercase border border-slate-200 bg-slate-50 text-slate-700 rounded">
                             {account.platform}
